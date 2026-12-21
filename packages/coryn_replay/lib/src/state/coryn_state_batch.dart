@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:typed_data';
 
 /// Binary state batch, decoded by the Kotlin `CorynFlutterStateBatchDecoder`.
@@ -7,6 +6,10 @@ import 'dart:typed_data';
 /// key UTF-8 and, for [putOperation] and [failureOperation], `u32 length` and the UTF-8 JSON or failure message.
 /// The generation (attachment of the sending isolate) is written by the platform bridge at [generationOffset].
 final class CorynStateBatchWriter {
+  CorynStateBatchWriter() {
+    _reserveHeader();
+  }
+
   static const int version = 2;
   static const int generationOffset = 1;
   static const int headerSize = 9;
@@ -21,37 +24,41 @@ final class CorynStateBatchWriter {
   int get count => _count;
 
   /// Bytes written so far, header excluded.
-  int get length => _body.length;
+  int get length => _body.length - headerSize;
 
   bool get isEmpty => _count == 0;
 
+  void _reserveHeader() {
+    _body.add(Uint8List(headerSize)..[0] = version);
+  }
+
   /// The state of [key] is [json].
-  void put(String key, Uint8List json) {
+  void put(Uint8List key, Uint8List json) {
     _body.addByte(putOperation);
-    _addBytes(utf8.encode(key));
+    _addBytes(key);
     _addBytes(json);
     _count++;
   }
 
   /// The provider of [key] was removed.
-  void remove(String key) {
+  void remove(Uint8List key) {
     _body.addByte(removeOperation);
-    _addBytes(utf8.encode(key));
+    _addBytes(key);
     _count++;
   }
 
   /// The provider of [key] returned `null`: the state is finished.
-  void missing(String key) {
+  void missing(Uint8List key) {
     _body.addByte(missingOperation);
-    _addBytes(utf8.encode(key));
+    _addBytes(key);
     _count++;
   }
 
   /// The provider of [key] failed; native reports it through its provider failure policy.
-  void failure(String key, String message) {
+  void failure(Uint8List key, Uint8List message) {
     _body.addByte(failureOperation);
-    _addBytes(utf8.encode(key));
-    _addBytes(utf8.encode(message));
+    _addBytes(key);
+    _addBytes(message);
     _count++;
   }
 
@@ -63,13 +70,12 @@ final class CorynStateBatchWriter {
   }
 
   Uint8List build() {
-    final body = _body.takeBytes();
-    final result = Uint8List(headerSize + body.length);
+    final result = _body.takeBytes();
     final header = ByteData.sublistView(result, 0, headerSize);
     header.setUint8(0, version);
     header.setUint32(5, _count, Endian.little);
-    result.setRange(headerSize, result.length, body);
     _count = 0;
+    _reserveHeader();
     return result;
   }
 }

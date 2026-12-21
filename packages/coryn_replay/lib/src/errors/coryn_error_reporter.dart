@@ -1,9 +1,13 @@
+import 'dart:io' show HttpException;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart' show NetworkImageLoadException;
 
-import '../coryn.dart';
 import '../state/coryn_state.dart';
+import 'coryn_diagnostic_stack.dart';
+import 'store/coryn_error_reporter_store.dart';
+import 'store/coryn_error_reporter_store_impl.dart';
 
 /// Records uncaught Flutter framework and platform-dispatcher errors as Coryn events. `Coryn.init` installs it.
 ///
@@ -20,70 +24,62 @@ abstract final class CorynErrorReporter {
   static const String eventId = 'FlutterError';
   static const int maxMessageLength = 2000;
   static const int maxStackLines = 40;
-  static const int maxEventsPerWindow = 10;
-  static const Duration window = Duration(seconds: 1);
-  static final Stopwatch _clock = Stopwatch()..start();
+  static const int maxEventsPerWindow = CorynErrorReporterStoreImpl.maxEventsPerWindow;
+  static const Duration window = CorynErrorReporterStoreImpl.window;
+  static final _libraryName = RegExp(r'^[\w.-]{1,80}(?: (?:library|framework|dispatcher|resource service))?$');
 
   /// Current time for the recording window; tests replace it.
   @visibleForTesting
-  static Duration Function() now = _clockElapsed;
-  static Duration _windowStart = Duration.zero;
-  static int _windowCount = 0;
-  static bool _isInstalled = false;
-  static FlutterExceptionHandler? _previousFlutterHandler;
-  static ui.ErrorCallback? _previousDispatcherHandler;
-  static FlutterExceptionHandler? _flutterHandler;
-  static ui.ErrorCallback? _dispatcherHandler;
+  static Duration Function() get now => CorynErrorReporterStore.now;
+
+  @visibleForTesting
+  static set now(Duration Function() value) => CorynErrorReporterStore.now = value;
 
   /// Installs the handlers once per isolate. [includeMessages] adds the (truncated) error message to recorded errors,
-  /// which always hold the type, library and stack frames.
-  static void install({required bool includeMessages}) {
-    if (_isInstalled) return;
-    _isInstalled = true;
-    final previousFlutterHandler = _previousFlutterHandler = FlutterError.onError;
-    FlutterError.onError = _flutterHandler = (FlutterErrorDetails details) {
+  /// which always hold the type, library and stack frames. The message is null for errors whose text repeats a full
+  /// URL ([NetworkImageLoadException], an [HttpException] with a URI) or raw input (a [FormatException] with a
+  /// source), and for any other whose truncated message contains `://`: an absolute URL, also one that a wrapper or
+  /// package:http's `ClientException` repeats. Such URLs and inputs can contain credentials.
+  static void install({
+    required bool includeMessages,
+    required bool Function() isRecordingStopped,
+    required void Function(String eventId, CorynState state) addEvent,
+  }) {
+    if (CorynErrorReporterStore.isInstalled) return;
+    CorynErrorReporterStore.isInstalled = true;
+    final previousFlutterHandler = CorynErrorReporterStore.previousFlutterHandler = FlutterError.onError;
+    FlutterError.onError = CorynErrorReporterStore.flutterHandler = (FlutterErrorDetails details) {
       if (!_isPresentedByCoryn(details)) {
-        _record(details.exception, details.stack, details.library, isFatal: false, includeMessages: includeMessages);
+        _record(
+          details.exception,
+          details.stack,
+          details.library,
+          isFatal: false,
+          includeMessages: includeMessages,
+          isRecordingStopped: isRecordingStopped,
+          addEvent: addEvent,
+        );
       }
       previousFlutterHandler?.call(details);
     };
     final dispatcher = ui.PlatformDispatcher.instance;
-    final previousDispatcherHandler = _previousDispatcherHandler = dispatcher.onError;
-    dispatcher.onError = _dispatcherHandler = (Object error, StackTrace stack) {
-      _record(error, stack, 'platform dispatcher', isFatal: true, includeMessages: includeMessages);
+    final previousDispatcherHandler = CorynErrorReporterStore.previousDispatcherHandler = dispatcher.onError;
+    dispatcher.onError = CorynErrorReporterStore.dispatcherHandler = (Object error, StackTrace stack) {
+      _record(
+        error,
+        stack,
+        'platform dispatcher',
+        isFatal: true,
+        includeMessages: includeMessages,
+        isRecordingStopped: isRecordingStopped,
+        addEvent: addEvent,
+      );
       return previousDispatcherHandler?.call(error, stack) ?? false;
     };
   }
 
   /// Restores the handlers that Coryn still owns and allows another install, for `CorynRuntime.debugReset`.
-  static void debugReset() {
-    now = _clockElapsed;
-    _windowStart = now();
-    _windowCount = 0;
-    if (!_isInstalled) return;
-    if (FlutterError.onError == _flutterHandler) FlutterError.onError = _previousFlutterHandler;
-    final dispatcher = ui.PlatformDispatcher.instance;
-    if (dispatcher.onError == _dispatcherHandler) dispatcher.onError = _previousDispatcherHandler;
-    _isInstalled = false;
-    _previousFlutterHandler = null;
-    _previousDispatcherHandler = null;
-    _flutterHandler = null;
-    _dispatcherHandler = null;
-  }
-
-  static Duration _clockElapsed() => _clock.elapsed;
-
-  /// Takes one recording from the window's budget; an attempt counts even if its recording fails.
-  static bool _takeWindowBudget() {
-    final time = now();
-    if (time - _windowStart >= window) {
-      _windowStart = time;
-      _windowCount = 0;
-    }
-    if (_windowCount >= maxEventsPerWindow) return false;
-    _windowCount++;
-    return true;
-  }
+  static void debugReset() => CorynErrorReporterStore.reset();
 
   static bool _isPresentedByCoryn(FlutterErrorDetails details) => details.library?.startsWith('coryn_replay') ?? false;
 
@@ -94,25 +90,39 @@ abstract final class CorynErrorReporter {
     String? library, {
     required bool isFatal,
     required bool includeMessages,
+    required bool Function() isRecordingStopped,
+    required void Function(String eventId, CorynState state) addEvent,
   }) {
     try {
-      if (!_takeWindowBudget()) return;
-      final frames = stack?.toString().split('\n').where((String line) => line.trim().isNotEmpty).take(maxStackLines);
+      if (isRecordingStopped() || !CorynErrorReporterStore.takeWindowBudget()) return;
+      final frames = diagnosticFrames(stack, maxStackLines);
       final state = CorynJsonState(<String, Object?>{
         'type': error.runtimeType.toString(),
-        'library': library,
+        'library': library != null && _libraryName.hasMatch(library) ? library : null,
         'uncaught': isFatal,
         if (includeMessages) 'message': _message(error),
         'stack': frames?.toList(growable: false),
       });
-      Coryn.addEvent(eventId, state: state);
+      addEvent(eventId, state);
     } catch (_) {
       // A throwing toString() of the app's error, for example.
     }
   }
 
-  static String _message(Object error) {
-    final message = error.toString();
-    return message.length > maxMessageLength ? message.substring(0, maxMessageLength) : message;
+  /// Null for the errors named in [install]; the known URL- and input-bearing types are not converted.
+  static String? _message(Object error) {
+    if (error is NetworkImageLoadException ||
+        (error is HttpException && error.uri != null) ||
+        (error is FormatException && error.source != null)) {
+      return null;
+    }
+    var message = error.toString();
+    if (message.length > maxMessageLength) {
+      // A cut after a lead surrogate would leave a lone surrogate, which is not valid Unicode text.
+      final isPairSplit = (message.codeUnitAt(maxMessageLength - 1) & 0xFC00) == 0xD800;
+      message = message.substring(0, isPairSplit ? maxMessageLength - 1 : maxMessageLength);
+    }
+    // Only the kept text is checked: it is all that is recorded.
+    return message.contains('://') ? null : message;
   }
 }

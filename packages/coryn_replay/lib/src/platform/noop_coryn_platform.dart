@@ -1,11 +1,12 @@
 import 'dart:typed_data';
 
+import '../capture/coryn_frame_message.dart' show CorynCaptureFailureReason;
 import '../configuration.dart';
-import '../network/coryn_api_request.dart';
 import 'coryn_platform.dart';
 
-/// Used on platforms without a native Coryn SDK (iOS, web, desktop): every call completes immediately and records nothing.
-final class NoopCorynPlatform implements CorynPlatform {
+/// Used on platforms without a native Coryn SDK (iOS, web, desktop): every call completes immediately and records
+/// nothing.
+final class NoopCorynPlatform implements CorynPlatform, CorynCaptureFailureNotifier {
   const NoopCorynPlatform();
 
   @override
@@ -24,28 +25,52 @@ final class NoopCorynPlatform implements CorynPlatform {
   Future<void> stopRecording(String? reason) async {}
 
   @override
-  Future<int> registerScreen(String name, bool isDialog, Map<String, Object>? arguments) async => 0;
+  Future<int> registerScreen(
+    String name,
+    bool isDialog,
+    Map<String, Object>? arguments, {
+    CorynScreenRecordingConfiguration recordingConfiguration = const CorynScreenRecordingConfiguration(),
+  }) async => 0;
 
   @override
   Future<void> unregisterScreen(int handle) async {}
 
   @override
+  Future<void> setUiCapturesDisabledByScreen(bool isDisabled) async {}
+
+  @override
   Future<void> addEvent(String eventId, String? stateJson, int timePassedMs) async {}
 
   @override
-  Future<void> addApiRequest(CorynApiRequest request) async {}
+  Future<void> addApiRequest(Map<String, Object?> request) async {}
+
+  @override
+  Future<void> reportUxEvent(String eventId, {int timePassedMs = 0, int? durationMs}) async {}
+
+  @override
+  Future<void> onApiInterceptorInstalled() async {}
+
+  @override
+  Future<void> onApiRequestStarted(int id) async {}
+
+  @override
+  Future<void> onApiRequestFinished(int id) async {}
+
+  @override
+  Future<void> onApiCallFinished({
+    required String? identity,
+    required String method,
+    required int sentAtUs,
+    required int answeredAtUs,
+    required bool isSuccessful,
+    required bool isJsonResponse,
+  }) async {}
 
   @override
   Future<void> showToast(String text, bool isLong) async {}
 
   @override
   Future<void> setUserId(String? userId) async {}
-
-  @override
-  Future<void> sendScreenText(int requestId, List<List<Object>> items) async {}
-
-  @override
-  Future<void> sendTouch(int action, int actionPointer, List<num> pointers, int eventTimeMs) async {}
 
   @override
   Future<bool> sendStateBatch(Uint8List batch) async => true;
@@ -55,6 +80,12 @@ final class NoopCorynPlatform implements CorynPlatform {
 
   @override
   Future<bool> sendUiUnchanged() async => true;
+
+  @override
+  void notifyCaptureFailure(CorynCaptureFailureReason reason, {required int geometryRevision, required int run}) {}
+
+  @override
+  Future<bool> eraseAllData() async => false;
 
   @override
   Future<Map<String, Object?>> debugStats() async => const <String, Object?>{};

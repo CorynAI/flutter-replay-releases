@@ -1,156 +1,136 @@
 import 'package:flutter/widgets.dart';
 
-import '../coryn.dart';
-import 'coryn_screen_registration.dart';
+import '../configuration.dart';
+import 'coryn_screen_arguments.dart';
+import 'main/coryn_navigator_observer_impl.dart';
+import 'service/sanitizer/coryn_route_name_sanitizer_service.dart';
 
 /// Records the top-most page, dialog or sheet route of a [Navigator] as the current screen.
 ///
-/// The screen is the top-most route that is a [PageRoute], or that [screenName] names. By default pages and popup routes
-/// ([PopupRoute]: dialogs, bottom sheets, menus) are named by their [RouteSettings.name], so a named dialog or sheet is a
-/// screen of its own, recorded with `isDialog: true`, and the page below becomes the screen again when it closes. An
-/// unnamed popup route records no screen and leaves the page below as the screen; an unnamed page records no screen.
-/// Override [screenName] to name routes yourself (`null` records no screen). Route arguments are not recorded unless
-/// [screenArguments] returns them, because they often contain private data. The name and arguments are read when a route
-/// becomes the screen: a reused `Page` updated in place keeps them (give it a new key, or use `CorynScreen`).
+/// A route is a screen only when [screenName] gives it a name, which is recorded as given. The default,
+/// [defaultScreenName], names a [PageRoute] or [PopupRoute] by its [RouteSettings.name] without a link's query,
+/// fragment and user information, and names no other route. Keep private data out of route paths, or name such routes
+/// with a [screenName] of your own. The observer takes, from the top, the top-most route that is a [PageRoute] or
+/// named and is neither a [PopupRoute] (dialog, bottom sheet, menu) nor translucent, together with the named popups
+/// and the translucent pages or named routes above it, and registers each of these that has a name, bottom to top;
+/// a popup is recorded with `isDialog: true`. The newest of them is the recorded screen. An unnamed route among them
+/// registers nothing, so the newest named route below it stays the screen; when that top-most opaque page is unnamed
+/// and nothing above it is named, the Navigator records no screen.
+/// Routes below a named popup or translucent page stay registered, and the newest of them is the screen again when it
+/// closes. Route arguments are not recorded unless [screenArguments] returns them, because they often contain private
+/// data. The name and arguments are read when a route is registered: a reused `Page` updated in place keeps them (give
+/// it a new key, or use `CorynScreen`). With a [screenRecordingConfiguration] callback, a route below the top that the
+/// observer has not classified yet is also asked [screenName], and when it has a name [screenRecordingConfiguration],
+/// once after Flutter installed it (it may be drawn without becoming the screen). [screenName], [screenArguments] and
+/// [screenRecordingConfiguration] must answer the same for the same route for as long as it lives.
+///
+/// Native records the newest registered screen. The SDK restores the order in two cases: a page shown again after the
+/// pages above it left gets its earlier inner screens (a nested Navigator's pages, `CorynScreen`s) back above it, and
+/// a `CorynScreen` re-registered in place keeps the screens above it. Otherwise screens follow registration order: a
+/// route changed underneath a still visible dialog or page of another Navigator becomes the recorded screen.
 ///
 /// Create one observer per Navigator and keep it for the Navigator's lifetime (a `State` field, not `build`): a new
 /// observer does not learn the routes pushed before it. Call [dispose] when the Navigator goes away while the app keeps
-/// running (for example a nested Navigator), because observers get no callback for that.
+/// running (for example a nested Navigator, or the Navigator of an app re-keyed to reset it), because observers get no
+/// callback for that.
 ///
 /// With `Navigator.pages`, observers hear no callback for pages reordered below an unchanged top route. Removing or
 /// replacing a lower page imperatively (`removeRoute`, `replace`) after such a reorder can then record a covered page.
+///
+/// [screenRecordingConfiguration] is read only for named routes: an unnamed route, such as a `MaterialPageRoute`
+/// without a name, is no screen, and its configuration is never asked or applied, so name every route that must
+/// restrict recording. Every callback gets the route as the Navigator holds it, so a deep-linked route's
+/// [RouteSettings.name] keeps the link's query and fragment. Comparing that name with a bare path misses the link.
+/// Match a route to restrict by its recorded name, [defaultScreenName] or your own [screenName]. For a named route
+/// the configuration applies while the route is a registered screen:
+/// `enableUiCapturesRecording: false` blocks UI captures in Dart from the registration, and either flag `false` blocks
+/// touch recording once Android accepted it. A replacing screen is registered before the one it replaces is
+/// unregistered, and a released screen's UI capture block stays in Dart until native has answered every call for it. A
+/// named route that is not registered (covered, or gone but still shown by a transition) keeps only
+/// `enableUiCapturesRecording: false` in force, in every frame in which it is drawn, also when no screen is registered
+/// at all: a back gesture, a translucent or interrupted route above it, a removed route still shown by a transition. UI
+/// captures stop from that frame; touches stop once the Android SDK has applied the block, as for a registered screen
+/// without UI captures (with an Android SDK of 1.1.139 or earlier, which lacks that call, touches continue). The
+/// route's own touch flag is not applied. For a stock modal route that is while the Overlay paints the entry that holds
+/// its page; a route with other overlay entries counts as drawn while any of them is mounted. Content such a route
+/// shows outside its own overlay entries (an `OverlayPortal` or overlay entry in an outer Overlay, a Hero flight, a
+/// dialog it opened) is not covered by that once another page covers the route.
+///
+/// A callback that throws goes to the app's error handling (`FlutterError.onError`) and the navigation continues. The
+/// callback that threw is never asked again for that route. Only a throwing [screenName] or
+/// [screenRecordingConfiguration] of an observer with a [screenRecordingConfiguration] callback restricts the route,
+/// which then blocks UI captures in every frame in which it is drawn, as a covered route without UI captures does. A
+/// route whose [screenName] throws records no screen and is not configured, so it blocks also while it is the top
+/// route. Without a [screenRecordingConfiguration] callback it only records no screen. A route whose
+/// [screenRecordingConfiguration] throws is registered under the name [screenName] gives with both flags `false`, and
+/// still blocks when it is drawn after that registration was released. A route whose callbacks answered before is
+/// asked again when it is registered again, such as a page shown again after the page above it left. If [screenName]
+/// or [screenRecordingConfiguration] throws at that point, the route is restricted from then on. A route whose
+/// [screenArguments] throws restricts nothing and is registered without arguments and with its known configuration.
 class CorynNavigatorObserver extends NavigatorObserver {
-  CorynNavigatorObserver({String? Function(Route<dynamic> route)? screenName, this.screenArguments})
-    : screenName = screenName ?? defaultScreenName;
+  CorynNavigatorObserver({
+    String? Function(Route<dynamic> route)? screenName,
+    this.screenArguments,
+    this.screenRecordingConfiguration,
+  }) : screenName = screenName ?? defaultScreenName {
+    _impl = CorynNavigatorObserverImpl(
+      screenName: this.screenName,
+      screenArguments: screenArguments,
+      screenRecordingConfiguration: screenRecordingConfiguration,
+    );
+  }
 
   /// Name of [route], or `null` to record no screen for it.
   final String? Function(Route<dynamic> route) screenName;
 
-  /// Optional `String`/`num`/`bool` arguments recorded with the screen.
-  final Map<String, Object>? Function(Route<dynamic> route)? screenArguments;
+  /// Optional arguments recorded with the screen.
+  final CorynScreenArguments? Function(Route<dynamic> route)? screenArguments;
 
-  /// Every route of the navigator, bottom to top.
-  final List<Route<dynamic>> _routes = <Route<dynamic>>[];
+  /// Permissions of a named route, read when it is registered or first classified below the top; defaults inherit
+  /// session settings. Not asked for unnamed routes. Its `ignoredUxIssues` are copied at each registration of the
+  /// route and only add to what the recording ignores; a route whose callback throws ignores none.
+  final CorynScreenRecordingConfiguration Function(Route<dynamic> route)? screenRecordingConfiguration;
 
-  /// The registered screens, bottom to top: the top-most page and the named popups above it.
-  final List<(Route<dynamic>, CorynScreenRegistration?)> _screens = <(Route<dynamic>, CorynScreenRegistration?)>[];
+  late final CorynNavigatorObserverImpl _impl;
 
-  /// Default naming: the name of a [PageRoute] or a [PopupRoute].
-  static String? defaultScreenName(Route<dynamic> route) {
-    final isNamedByDefault = route is PageRoute || route is PopupRoute;
-    return isNamedByDefault ? route.settings.name : null;
-  }
-
-  /// A declarative `Navigator.pages` update can add a page below the top one; no [previousRoute] means at the bottom.
-  @override
-  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
-    final previousIndex = previousRoute == null ? -1 : _routes.indexOf(previousRoute);
-    final isUnknownPrevious = previousRoute != null && previousIndex < 0;
-    if (isUnknownPrevious) {
-      _routes.add(route);
-    } else {
-      _routes.insert(previousIndex + 1, route);
-    }
-    _update();
-  }
-
-  /// A `Navigator.pages` update can reorder existing routes without pushing or popping them. Flutter keeps the pageless
-  /// routes (dialogs, pushed routes) of a page after it, so the new top's page moves to the top with them. When it
-  /// reassembles the history, Flutter reverses the pageless routes of the top page: the new top is then the lowest of
-  /// them (removals are reported before this callback, so a pop never leaves the top below other routes).
-  @override
-  void didChangeTop(Route<dynamic> topRoute, Route<dynamic>? previousTopRoute) {
-    final topIndex = _routes.indexOf(topRoute);
-    if (topIndex < 0) return;
-    var start = topIndex;
-    while (start > 0 && !_isPage(_routes[start])) {
-      start--;
-    }
-    var end = topIndex + 1;
-    while (end < _routes.length && !_isPage(_routes[end])) {
-      end++;
-    }
-    final group = _routes.sublist(start, end);
-    _routes.removeRange(start, end);
-    final pagelessStart = _isPage(group.first) ? 1 : 0;
-    final isReversed = group.length - pagelessStart > 1 && identical(group[pagelessStart], topRoute);
-    final pageless = group.sublist(pagelessStart);
-    _routes
-      ..addAll(group.sublist(0, pagelessStart))
-      ..addAll(isReversed ? pageless.reversed : pageless);
-    _update();
-  }
-
-  static bool _isPage(Route<dynamic> route) => route.settings is Page<Object?>;
+  /// Names a [PageRoute] or a [PopupRoute] by its [RouteSettings.name] without the private parts a link can carry,
+  /// because screen names are recorded with the session. This is the default [screenName].
+  ///
+  /// `WidgetsApp` pushes a deep link to a Navigator app without `routerConfig` as a route named by the link's path,
+  /// query and fragment, percent-decoded, such as `/reset-password?token=...#...`.
+  /// Apps also push links as route names. The name therefore ends before its first `?` or `#`. Absolute names such as
+  /// `https://user:password@host/path` and scheme-relative names such as `//user@host/path` also lose the user
+  /// information of their authority. A name that is only a query or fragment becomes `/`, so the route stays a screen
+  /// and [screenRecordingConfiguration] is asked. Nothing is decoded or parsed. The rest of the name keeps its exact
+  /// text, path included, so `/home`, `/users/42` and `Confirm` stay unchanged. A question mark or `#` in an ordinary
+  /// name also ends it, so `Delete item?` becomes `Delete item`.
+  ///
+  /// The route itself stays unchanged, and the other callbacks and the app see the full [RouteSettings.name].
+  /// A callback that matches a route by its recorded name compares this value, which also matches a deep link with a
+  /// query.
+  static String? defaultScreenName(Route<dynamic> route) => CorynRouteNameSanitizerService.defaultScreenName(route);
 
   @override
-  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
-    _routes.remove(route);
-    _update();
-  }
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) => _impl.didPush(route, previousRoute);
 
   @override
-  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) {
-    _routes.remove(route);
-    _update();
-  }
+  void didChangeTop(Route<dynamic> topRoute, Route<dynamic>? previousTopRoute) =>
+      _impl.didChangeTop(topRoute, previousTopRoute);
 
   @override
-  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
-    final index = oldRoute == null ? -1 : _routes.indexOf(oldRoute);
-    if (newRoute == null) {
-      if (index >= 0) _routes.removeAt(index);
-    } else if (index >= 0) {
-      _routes[index] = newRoute;
-    } else {
-      _routes.add(newRoute);
-    }
-    _update();
-  }
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) => _impl.didPop(route, previousRoute);
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) => _impl.didRemove(route, previousRoute);
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) =>
+      _impl.didReplace(newRoute: newRoute, oldRoute: oldRoute);
+
+  /// Routes watched for UI-capture restrictions, for tests.
+  @visibleForTesting
+  int get watchedRouteCount => _impl.watchedRouteCount;
 
   /// Ends the current screen and forgets the routes. Safe to call more than once.
-  void dispose() {
-    _unregisterFrom(0);
-    _routes.clear();
-  }
-
-  /// A named popup is registered above the page and popups below it, which stay registered: when it closes, native
-  /// returns to the newest screen still registered, which may be a nested Navigator's page or a `CorynScreen` inside
-  /// the screen below. Screens that stay are not registered again; a change below them registers them again above it.
-  void _update() {
-    final routes = _screenRoutes();
-    var kept = 0;
-    while (kept < _screens.length && kept < routes.length && identical(_screens[kept].$1, routes[kept])) {
-      kept++;
-    }
-    _unregisterFrom(kept);
-    for (final route in routes.skip(kept)) {
-      _screens.add((route, _register(route)));
-    }
-  }
-
-  void _unregisterFrom(int index) {
-    for (var i = _screens.length - 1; i >= index; i--) {
-      _screens[i].$2?.unregister();
-    }
-    _screens.removeRange(index, _screens.length);
-  }
-
-  CorynScreenRegistration? _register(Route<dynamic> route) {
-    final name = screenName(route);
-    if (name == null) return null;
-    return Coryn.registerScreen(name, isDialog: route is PopupRoute, arguments: screenArguments?.call(route));
-  }
-
-  /// The top-most screen route that is not a popup and the named popups above it, bottom to top.
-  List<Route<dynamic>> _screenRoutes() {
-    final popups = <Route<dynamic>>[];
-    for (final route in _routes.reversed) {
-      final isScreen = route is PageRoute || screenName(route) != null;
-      if (!isScreen) continue;
-      if (route is! PopupRoute) return <Route<dynamic>>[route, ...popups.reversed];
-      popups.add(route);
-    }
-    return popups.reversed.toList();
-  }
+  void dispose() => _impl.dispose();
 }

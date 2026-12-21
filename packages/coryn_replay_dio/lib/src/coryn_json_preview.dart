@@ -67,31 +67,32 @@ final class _JsonPreviewWriter {
     _checkFull();
   }
 
-  /// Escapes like `jsonEncode` (quotes, backslashes, control characters, unpaired surrogates), one code unit at a time,
-  /// checking for a full preview at least every 256 code units.
+  /// Escapes like `jsonEncode` (quotes, backslashes, control characters, unpaired surrogates). Runs of code units that
+  /// need no escape are written as substrings, flushed before every check for a full preview, at least every 256 code
+  /// units.
   void _writeString(String value) {
     _buffer.write('"');
+    var runStart = 0;
     var nextCheck = 0;
     for (var i = 0; i < value.length; i++) {
       if (i >= nextCheck) {
+        if (runStart < i) _buffer.write(value.substring(runStart, i));
+        runStart = i;
         _checkFull();
         nextCheck = i + 256;
       }
       final unit = value.codeUnitAt(i);
-      if (unit >= 0x20 && unit != 0x22 && unit != 0x5C && !_isSurrogate(unit)) {
-        _buffer.writeCharCode(unit);
-        continue;
-      }
+      if (unit >= 0x20 && unit != 0x22 && unit != 0x5C && !_isSurrogate(unit)) continue;
       final isPairStart = _isLead(unit) && i + 1 < value.length && _isTrail(value.codeUnitAt(i + 1));
       if (isPairStart) {
-        _buffer
-          ..writeCharCode(unit)
-          ..writeCharCode(value.codeUnitAt(i + 1));
         i++;
         continue;
       }
+      if (runStart < i) _buffer.write(value.substring(runStart, i));
       _buffer.write(_escape(unit));
+      runStart = i + 1;
     }
+    if (runStart < value.length) _buffer.write(runStart == 0 ? value : value.substring(runStart));
     _buffer.write('"');
   }
 

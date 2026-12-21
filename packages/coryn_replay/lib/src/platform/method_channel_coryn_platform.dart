@@ -4,20 +4,19 @@ import 'package:flutter/services.dart';
 
 import '../capture/coryn_frame_message.dart';
 import '../configuration.dart';
-import '../network/coryn_api_request.dart';
 import '../state/coryn_state_batch.dart';
 import 'coryn_platform.dart';
 
 /// Android implementation: talks to the Kotlin plugin, which calls the Coryn Android SDK.
 ///
-/// Channels:
-/// * `ai.coryn.replay/methods`: SDK calls (standard codec, Android main thread).
-/// * `ai.coryn.replay/control`: native callbacks (capture start/stop, recording started).
-/// * `ai.coryn.replay/states`: binary state batches, handled on a background task queue.
-/// * `ai.coryn.replay/frames`: binary frames and UI-unchanged ticks, handled on a background task queue.
-final class MethodChannelCorynPlatform implements CorynPlatform {
+/// SDK calls use `ai.coryn.replay/methods` (standard codec, Android main thread) and native callbacks (capture
+/// start/stop, recording started) `ai.coryn.replay/control`. Binary state batches use `ai.coryn.replay/states`, and
+/// binary frames, UI-unchanged ticks and capture failure notices `ai.coryn.replay/frames`, both handled on a background
+/// task queue.
+final class MethodChannelCorynPlatform implements CorynPlatform, CorynCaptureFailureNotifier {
   MethodChannelCorynPlatform({BinaryMessenger? messenger})
-    : _methods = MethodChannel(methodsChannelName, const StandardMethodCodec(), messenger),
+    : _messenger = messenger,
+      _methods = MethodChannel(methodsChannelName, const StandardMethodCodec(), messenger),
       _control = MethodChannel(controlChannelName, const StandardMethodCodec(), messenger),
       _states = BasicMessageChannel<ByteData>(statesChannelName, const BinaryCodec(), binaryMessenger: messenger),
       _frames = BasicMessageChannel<ByteData>(framesChannelName, const BinaryCodec(), binaryMessenger: messenger);
@@ -30,34 +29,44 @@ final class MethodChannelCorynPlatform implements CorynPlatform {
   /// Message type bytes of the frames channel.
   static const int frameMessageType = 1;
   static const int unchangedMessageType = 2;
+  static const int captureFailureMessageType = CorynCaptureFailureMessage.type;
 
+  final BinaryMessenger? _messenger;
   final MethodChannel _methods;
   final MethodChannel _control;
   final BasicMessageChannel<ByteData> _states;
   final BasicMessageChannel<ByteData> _frames;
   static final ByteData _unchangedMessage = ByteData(1)..setUint8(0, unchangedMessageType);
+  bool _headerPending = false;
 
   /// Attachment generation from the last `attach`; native drops messages of other generations.
   int _generation = 0;
+
+  /// Whether the last `attach` succeeded and its reply says that native reads capture failure notices. An older
+  /// native plugin sends no `captureFailuresSupported`, and would not know the message type.
+  bool _isCaptureFailuresSupported = false;
 
   @override
   bool get isSupported => true;
 
   @override
   Future<CorynNativeStatus> attach(CorynPlatformListener listener) async {
+    // Until this attach succeeded, the native side is unknown.
+    _isCaptureFailuresSupported = false;
     _control.setMethodCallHandler((MethodCall call) => _onControl(listener, call));
-    final status = await _methods.invokeMapMethod<String, Object?>('attach') ?? const <String, Object?>{};
+    final status = (await _methods.invokeMapMethod<String, Object?>('attach'))!;
     _generation = status['generation']! as int;
-    final targetFps = status['captureTargetFps'] as num?;
-    return CorynNativeStatus(
-      captureTargetFps: targetFps?.toDouble(),
+    final nativeStatus = CorynNativeStatus(
+      captureTargetFps: status['captureTargetFps'] as double?,
+      captureRun: status['captureRun']! as int,
       sessionId: status['sessionId'] as String?,
-      geometryRevision: status['geometryRevision'] as int? ?? 0,
-      isRecordingStopped: status['isRecordingStopped'] as bool? ?? false,
-      // A native side without the surface tracker (before SDK 1.1.132) never reports it: capture as before, not never.
-      isSurfaceLive: status['isSurfaceLive'] as bool? ?? true,
-      isSurfaceFresh: status['isSurfaceFresh'] as bool? ?? false,
+      geometryRevision: status['geometryRevision']! as int,
+      isRecordingStopped: status['isRecordingStopped']! as bool,
+      isSurfaceLive: status['isSurfaceLive']! as bool,
+      isUxBridgeSupported: status['uxBridgeSupported'] as bool? ?? false,
     );
+    _isCaptureFailuresSupported = status['captureFailuresSupported'] == true;
+    return nativeStatus;
   }
 
   /// Native discards control replies, so a failure is reported here instead of being returned.
@@ -74,7 +83,7 @@ final class MethodChannelCorynPlatform implements CorynPlatform {
     switch (call.method) {
       case 'captureStart':
         final map = arguments as Map<Object?, Object?>;
-        listener.onCaptureStart((map['targetFps']! as num).toDouble());
+        listener.onCaptureStart(map['targetFps']! as double, map['run']! as int);
       case 'captureStop':
         listener.onCaptureStop();
       case 'captureInvalidate':
@@ -90,9 +99,6 @@ final class MethodChannelCorynPlatform implements CorynPlatform {
       case 'surfaceLive':
         final map = arguments as Map<Object?, Object?>;
         listener.onSurfaceLive(map['isLive']! as bool);
-      case 'screenTextRequest':
-        final map = arguments as Map<Object?, Object?>;
-        listener.onScreenTextRequest(map['requestId']! as int);
       default:
         throw MissingPluginException('Unknown Coryn control call ${call.method}');
     }
@@ -120,11 +126,17 @@ final class MethodChannelCorynPlatform implements CorynPlatform {
   }
 
   @override
-  Future<int> registerScreen(String name, bool isDialog, Map<String, Object>? arguments) async {
+  Future<int> registerScreen(
+    String name,
+    bool isDialog,
+    Map<String, Object>? arguments, {
+    CorynScreenRecordingConfiguration recordingConfiguration = const CorynScreenRecordingConfiguration(),
+  }) async {
     final handle = await _methods.invokeMethod<int>('registerScreen', <String, Object?>{
       'name': name,
       'isDialog': isDialog,
       'arguments': arguments,
+      ...recordingConfiguration.toMap(),
     });
     return handle!;
   }
@@ -132,6 +144,16 @@ final class MethodChannelCorynPlatform implements CorynPlatform {
   @override
   Future<void> unregisterScreen(int handle) {
     return _methods.invokeMethod<void>('unregisterScreen', <String, Object?>{'handle': handle});
+  }
+
+  /// A native SDK older than this call does not know it; the block then stays local to Dart.
+  @override
+  Future<void> setUiCapturesDisabledByScreen(bool isDisabled) async {
+    try {
+      await _methods.invokeMethod<void>('setUiCapturesDisabledByScreen', <String, Object?>{'isDisabled': isDisabled});
+    } on MissingPluginException {
+      return;
+    }
   }
 
   @override
@@ -144,8 +166,71 @@ final class MethodChannelCorynPlatform implements CorynPlatform {
   }
 
   @override
-  Future<void> addApiRequest(CorynApiRequest request) {
-    return _methods.invokeMethod<void>('addApiRequest', request.toMap());
+  Future<void> addApiRequest(Map<String, Object?> request) {
+    return _methods.invokeMethod<void>('addApiRequest', request);
+  }
+
+  @override
+  Future<void> reportUxEvent(String eventId, {int timePassedMs = 0, int? durationMs}) async {
+    try {
+      await _methods.invokeMethod<void>('reportUxEvent', <String, Object?>{
+        'eventId': eventId,
+        'timePassedMs': timePassedMs,
+        'durationMs': durationMs,
+      });
+    } on MissingPluginException {
+      return;
+    }
+  }
+
+  @override
+  Future<void> onApiInterceptorInstalled() async {
+    try {
+      await _methods.invokeMethod<void>('onApiInterceptorInstalled');
+    } on MissingPluginException {
+      return;
+    }
+  }
+
+  @override
+  Future<void> onApiRequestStarted(int id) async {
+    try {
+      await _methods.invokeMethod<void>('onApiRequestStarted', <String, Object?>{'id': id});
+    } on MissingPluginException {
+      return;
+    }
+  }
+
+  @override
+  Future<void> onApiRequestFinished(int id) async {
+    try {
+      await _methods.invokeMethod<void>('onApiRequestFinished', <String, Object?>{'id': id});
+    } on MissingPluginException {
+      return;
+    }
+  }
+
+  @override
+  Future<void> onApiCallFinished({
+    required String? identity,
+    required String method,
+    required int sentAtUs,
+    required int answeredAtUs,
+    required bool isSuccessful,
+    required bool isJsonResponse,
+  }) async {
+    try {
+      await _methods.invokeMethod<void>('onApiCallFinished', <String, Object?>{
+        'identity': identity,
+        'method': method,
+        'sentAtUs': sentAtUs,
+        'answeredAtUs': answeredAtUs,
+        'isSuccessful': isSuccessful,
+        'isJsonResponse': isJsonResponse,
+      });
+    } on MissingPluginException {
+      return;
+    }
   }
 
   @override
@@ -156,26 +241,6 @@ final class MethodChannelCorynPlatform implements CorynPlatform {
   @override
   Future<void> setUserId(String? userId) {
     return _methods.invokeMethod<void>('setUserId', <String, Object?>{'userId': userId});
-  }
-
-  @override
-  Future<void> sendScreenText(int requestId, List<List<Object>> items) {
-    return _methods.invokeMethod<void>('screenText', <String, Object?>{
-      'generation': _generation,
-      'requestId': requestId,
-      'items': items,
-    });
-  }
-
-  @override
-  Future<void> sendTouch(int action, int actionPointer, List<num> pointers, int eventTimeMs) {
-    return _methods.invokeMethod<void>('touch', <String, Object?>{
-      'generation': _generation,
-      'action': action,
-      'actionPointer': actionPointer,
-      'pointers': pointers,
-      'eventTimeMs': eventTimeMs,
-    });
   }
 
   @override
@@ -190,18 +255,59 @@ final class MethodChannelCorynPlatform implements CorynPlatform {
   Future<CorynFrameResult> sendFrame(Uint8List header, ByteData pixels) async {
     final data = ByteData.sublistView(header)
       ..setUint32(CorynFrameMessage.generationOffset, _generation, Endian.little);
-    // Both messages are queued now, in order, on the same channel; native pairs the pixels with the header before them.
-    // A failed header send fails the pixel send too, which reports it.
-    _frames.send(data).ignore();
-    final reply = await _frames.send(pixels);
+    // BinaryCodec passes these bytes through unchanged. A synchronous enqueue failure must propagate
+    // before the next part is sent, so this skips `_frames.binaryMessenger`: with platform channel
+    // profiling it is an async wrapper that turns the failure into a failed future.
+    final messenger = _messenger ?? ServicesBinding.instance.defaultBinaryMessenger;
+    if (_headerPending) {
+      // The previous pixel enqueue threw. Native consumes the next nonempty message as
+      // pixels. One byte can never be valid RGBA, so it retires the orphaned header.
+      messenger.send(framesChannelName, _unchangedMessage)?.ignore();
+      _headerPending = false;
+    }
+    final headerReply = messenger.send(framesChannelName, data);
+    _headerPending = true;
+    headerReply?.ignore();
+    final pixelReply = messenger.send(framesChannelName, pixels);
+    _headerPending = false;
+    final reply = await pixelReply;
     final code = reply == null || reply.lengthInBytes == 0 ? CorynFrameResult.rejected.index : reply.getUint8(0);
     return CorynFrameResult.values[code];
   }
 
   @override
   Future<bool> sendUiUnchanged() async {
+    if (_headerPending) return false;
     final reply = await _frames.send(_unchangedMessage);
     return reply != null && reply.lengthInBytes > 0 && reply.getUint8(0) == 0;
+  }
+
+  /// Queued synchronously on the frames channel, in order with frames, and never awaited. Like [sendFrame] it skips
+  /// `_frames.binaryMessenger`, so no profiling wrapper defers the enqueue.
+  @override
+  void notifyCaptureFailure(CorynCaptureFailureReason reason, {required int geometryRevision, required int run}) {
+    // After an orphaned header native reads the next nonempty message as its pixels; the notice is dropped then, and
+    // the next frame retires the header.
+    if (!_isCaptureFailuresSupported || _headerPending) return;
+    final message = CorynCaptureFailureMessage.encode(
+      reason: reason,
+      generation: _generation,
+      geometryRevision: geometryRevision,
+      run: run,
+    );
+    try {
+      final messenger = _messenger ?? ServicesBinding.instance.defaultBinaryMessenger;
+      messenger.send(framesChannelName, message)?.ignore();
+    } on OutOfMemoryError {
+      rethrow;
+    } catch (_) {
+      // Best effort: a notice that cannot be queued is dropped, neither retried nor reported.
+    }
+  }
+
+  @override
+  Future<bool> eraseAllData() async {
+    return await _methods.invokeMethod<bool>('eraseAllData') ?? false;
   }
 
   @override

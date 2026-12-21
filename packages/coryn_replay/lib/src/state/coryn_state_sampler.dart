@@ -66,20 +66,27 @@ final class _ProviderEntry {
   /// Consecutive `getState` failures and the earliest next read, like the native provider failure tracker.
   int failureCount = 0;
   Duration nextReadAt = Duration.zero;
+
+  /// The `CorynStateScope`s holding this registration.
+  final Set<Object> owners = Set<Object>.identity();
 }
 
 /// Samples Dart state providers on the UI isolate and sends only changes to the native provider cache.
 ///
 /// Sampling runs every 100 ms while the app is visible and every second while it is paused. Native samples user
-///   providers every 100 ms for 30 s after the app left the screen and then only its own default states, so a change in
-///   the background reaches native within a second and is recorded during that grace; later ones only refresh the
-///   native cache that native samples again on resume.
-/// * At most one batch is in flight. Until native acknowledges it, later samples are coalesced to the latest operation
-///   per key and encoded only when the next batch is sent. A failed batch makes its keys resend.
+/// providers every 100 ms for 30 s after the app left the screen and then only its own default states, so a change in
+/// the background reaches native within a second and is recorded during that grace; later ones only refresh the native
+/// cache that native samples again on resume.
+///
+/// At most one batch is in flight. Until native acknowledges it, later samples are coalesced to the latest operation
+/// per key and encoded only when the next batch is sent. A failed batch makes its keys resend.
+///
 /// `getState`/`toJson` failures and oversized JSON become failure operations, which the native proxy rethrows so the
-///   SDK's provider failure tracking (backoff, integration errors) applies. A failing provider is itself read again only
-///   after 1, 5, 15, 30 and then every 60 seconds, the native backoff.
+/// SDK's provider failure tracking (backoff, integration errors) applies. A failing provider is itself read again only
+/// after 1, 5, 15, 30 and then every 60 seconds, the native backoff.
+///
 /// A batch carries at most [maxBatchBytes] of state JSON; the rest stays coalesced for the next batch.
+///
 /// After [stop] (terminal, like the native `stopRecording`) nothing is sampled or registered again.
 final class CorynStateSampler {
   CorynStateSampler(this._sink);
@@ -102,6 +109,10 @@ final class CorynStateSampler {
 
   final CorynStateBatchSink _sink;
   final Map<String, _ProviderEntry> _entries = <String, _ProviderEntry>{};
+
+  /// How many ids of [_entries] hold each provider instance, so a removal needs no scan. By identity, like native:
+  /// equal providers stay distinct and their `==` and `hashCode` (app code) never run.
+  final Map<CorynStateProvider<CorynState>, int> _idCounts = Map<CorynStateProvider<CorynState>, int>.identity();
   final Map<String, _Operation> _pending = <String, _Operation>{};
 
   /// JSON of each key as native last applied it. A state that differs by `==` (for example a class without `==`) but
@@ -118,6 +129,10 @@ final class CorynStateSampler {
   bool _isRecording = false;
   bool _isInFlight = false;
   bool _isStopped = false;
+
+  /// Keys written into the batch [_flush] is assembling. App code it runs (`toJson`, the error handler of a failing
+  /// one) may remove a provider whose value is already written.
+  Set<String> _writtenKeys = const <String>{};
 
   int get providerCount => _entries.length;
 
@@ -142,9 +157,17 @@ final class CorynStateSampler {
   Duration _encodeTime = Duration.zero;
 
   /// Registers [provider] for [stateId], replacing (and notifying) a previous provider. Registering the same provider
-  /// again changes nothing, like native. A replacement keeps the last sampled state as its baseline: native has one
-  /// provider per id, so an equal state from the new provider is not sent again.
-  void provide(String stateId, CorynStateProvider<CorynState> provider) {
+  /// again changes nothing, like native, except that an [owner] then becomes one of its holders.
+  ///
+  /// A replacement continues where the previous provider left off, because native keeps one provider per id and its
+  /// failure tracker across Dart replacements. It keeps the baseline (an equal state, or the same `getState` failure
+  /// after it was sent, is not sent again) and the backoff of a failing read, and the app's error handler hears of the
+  /// id's failures once per unbroken registration (a `CorynStateScope` given a new provider on every rebuild would
+  /// otherwise report each time). After [remove] this sampler's bookkeeping for the id starts afresh.
+  ///
+  /// An [owner] holds the registration until it calls [release]. Owners that give the id the same provider share the
+  /// registration; a replacement belongs to its own owner only.
+  void provide(String stateId, CorynStateProvider<CorynState> provider, {Object? owner}) {
     final isIdTooLong = utf8.encode(stateId).length > maxStateIdBytes;
     if (isIdTooLong) throw ArgumentError.value(stateId, 'stateId', 'Longer than $maxStateIdBytes UTF-8 bytes');
     if (_isStopped) {
@@ -152,14 +175,29 @@ final class CorynStateSampler {
       return;
     }
     final previous = _entries[stateId];
-    if (previous != null && identical(previous.provider, provider)) return;
+    if (previous != null && identical(previous.provider, provider)) {
+      if (owner != null) previous.owners.add(owner);
+      return;
+    }
     final entry = _ProviderEntry(provider);
-    final baseline = previous?.baseline;
-    final isSampled = previous != null && baseline is! _Unsent && baseline is! _Failed;
-    if (isSampled) entry.baseline = baseline;
+    if (owner != null) entry.owners.add(owner);
+    if (previous != null) {
+      entry
+        ..baseline = previous.baseline
+        ..isFailureReported = previous.isFailureReported
+        ..failureCount = previous.failureCount
+        ..nextReadAt = previous.nextReadAt;
+    }
     _entries[stateId] = entry;
-    if (_pending[stateId] is _RemoveOperation) _pending.remove(stateId);
-    if (previous != null) _notifyIfUnregistered(stateId, previous.provider);
+    _idCounts[provider] = (_idCounts[provider] ?? 0) + 1;
+    final pending = _pending[stateId];
+    if (pending is _RemoveOperation || pending is _ValueOperation) {
+      // An earlier batch can be acknowledged before the replacement's first read. Do not flush
+      // a queued value belonging to the former provider, even if its replacement will compare equal.
+      _pending.remove(stateId);
+      entry.baseline = const _Unsent();
+    }
+    if (previous != null) _unregister(stateId, previous.provider);
     _schedule();
   }
 
@@ -171,9 +209,23 @@ final class CorynStateSampler {
     final isStaleRemoval = expected != null && !identical(entry.provider, expected);
     if (isStaleRemoval) return;
     _entries.remove(stateId);
-    _pending[stateId] = const _RemoveOperation();
-    _notifyIfUnregistered(stateId, entry.provider);
+    // Native holds none of this sampler's states before its first batch; queuing removals then would retain every id
+    // of an app that never records. One whose value that batch already holds is removed in the next.
+    if (_sentBatchCount > 0 || _writtenKeys.contains(stateId)) {
+      _pending[stateId] = const _RemoveOperation();
+    } else {
+      _pending.remove(stateId);
+    }
+    _unregister(stateId, entry.provider);
     _schedule();
+  }
+
+  /// Removes the registration of [stateId] once its last [owner] released it; a registration [owner] no longer holds
+  /// (replaced or removed since) stays.
+  void release(String stateId, Object owner) {
+    final entry = _entries[stateId];
+    if (entry == null || !entry.owners.remove(owner) || entry.owners.isNotEmpty) return;
+    remove(stateId);
   }
 
   /// Forgets every provider without sending removals (native already cleared them, or recording stopped). A provider
@@ -181,6 +233,7 @@ final class CorynStateSampler {
   void clear() {
     final entries = Map<String, _ProviderEntry>.of(_entries);
     _entries.clear();
+    _idCounts.clear();
     _pending.clear();
     _cancel();
     final notified = Set<CorynStateProvider<CorynState>>.identity();
@@ -201,9 +254,15 @@ final class CorynStateSampler {
   int get acknowledgedStateCount => _nativeJson.length;
 
   /// One provider instance may serve several ids; like native, it hears `onProviderRemove` only once no id holds it.
-  void _notifyIfUnregistered(String stateId, CorynStateProvider<CorynState> provider) {
-    final isRegistered = _entries.values.any((_ProviderEntry entry) => identical(entry.provider, provider));
-    if (!isRegistered) _notifyRemoved(stateId, provider);
+  /// Call once [_entries] dropped [provider] under [stateId], before app code runs: the count is settled before
+  /// `onProviderRemove`, which may reenter or throw.
+  void _unregister(String stateId, CorynStateProvider<CorynState> provider) {
+    final count = _idCounts.remove(provider) ?? 0;
+    if (count > 1) {
+      _idCounts[provider] = count - 1;
+    } else {
+      _notifyRemoved(stateId, provider);
+    }
   }
 
   /// A throwing `onProviderRemove` must not break the caller (for example `stopRecording`).
@@ -345,17 +404,26 @@ final class CorynStateSampler {
     final writer = CorynStateBatchWriter();
     final sent = <String, _Operation>{};
     final sentJson = <String, Uint8List>{};
-    for (final stateId in _pending.keys.toList(growable: false)) {
-      final operation = _pending[stateId];
-      if (operation == null) continue;
-      final result = _write(writer, stateId, operation, sentJson);
-      if (result == _WriteResult.full) break;
-      // `toJson` is app code and may have queued a newer operation for this key; that one waits for the next batch.
-      if (identical(_pending[stateId], operation)) _pending.remove(stateId);
-      if (result == _WriteResult.written) sent[stateId] = operation;
+    _writtenKeys = <String>{};
+    try {
+      for (final stateId in _pending.keys.toList(growable: false)) {
+        final operation = _pending[stateId];
+        if (operation == null) continue;
+        final result = _write(writer, stateId, operation, sentJson);
+        if (result == _WriteResult.full) break;
+        // `toJson` is app code and may have queued a newer operation for this key; that one waits for the next batch.
+        if (identical(_pending[stateId], operation)) _pending.remove(stateId);
+        if (result == _WriteResult.written) {
+          sent[stateId] = operation;
+          _writtenKeys.add(stateId);
+        }
+      }
+    } finally {
+      _writtenKeys = const <String>{};
     }
     _encodeTime += stopwatch.elapsed;
-    if (writer.isEmpty) return;
+    // App code run while writing (an error handler) may have stopped recording; nothing is sent after a stop.
+    if (writer.isEmpty || _isStopped) return;
     final batch = writer.build();
     _isInFlight = true;
     _sentBatchCount++;
@@ -390,7 +458,7 @@ final class CorynStateSampler {
     _Operation operation,
     Map<String, Uint8List> sentJson,
   ) {
-    final keyBytes = utf8.encode(stateId).length;
+    final key = utf8.encode(stateId);
     switch (operation) {
       case _ValueOperation(:final state):
         final (json, failure) = _encode(stateId, state);
@@ -398,23 +466,24 @@ final class CorynStateSampler {
         if (json != null) {
           final nativeJson = _nativeJson[stateId];
           if (nativeJson != null && listEquals(nativeJson, json)) return _WriteResult.unchanged;
-          if (!_fits(writer, keyBytes, json.length)) return _WriteResult.full;
-          writer.put(stateId, json);
+          if (!_fits(writer, key.length, json.length)) return _WriteResult.full;
+          writer.put(key, json);
           sentJson[stateId] = json;
         } else {
-          final message = failure ?? 'toJson failed';
-          if (!_fits(writer, keyBytes, utf8.encode(message).length)) return _WriteResult.full;
-          writer.failure(stateId, message);
+          final message = utf8.encode(failure ?? 'toJson failed');
+          if (!_fits(writer, key.length, message.length)) return _WriteResult.full;
+          writer.failure(key, message);
         }
       case _MissingOperation():
-        if (!_fits(writer, keyBytes, null)) return _WriteResult.full;
-        writer.missing(stateId);
+        if (!_fits(writer, key.length, null)) return _WriteResult.full;
+        writer.missing(key);
       case _FailureOperation(:final message):
-        if (!_fits(writer, keyBytes, utf8.encode(message).length)) return _WriteResult.full;
-        writer.failure(stateId, message);
+        final messageBytes = utf8.encode(message);
+        if (!_fits(writer, key.length, messageBytes.length)) return _WriteResult.full;
+        writer.failure(key, messageBytes);
       case _RemoveOperation():
-        if (!_fits(writer, keyBytes, null)) return _WriteResult.full;
-        writer.remove(stateId);
+        if (!_fits(writer, key.length, null)) return _WriteResult.full;
+        writer.remove(key);
     }
     return _WriteResult.written;
   }
@@ -461,6 +530,8 @@ final class CorynStateSampler {
       }
     } else {
       for (final MapEntry<String, _Operation>(key: stateId, value: operation) in sent.entries) {
+        // Native may have applied part of the batch before rejecting it, so what it holds for these keys is unknown.
+        _nativeJson.remove(stateId);
         final entry = _entries[stateId];
         if (entry != null) {
           entry.baseline = const _Unsent();

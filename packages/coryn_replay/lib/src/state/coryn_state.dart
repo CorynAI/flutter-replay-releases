@@ -8,16 +8,23 @@ import 'package:collection/collection.dart';
 abstract interface class CorynState {
   /// JSON-encodable value (`Map`, `List`, `String`, `num`, `bool` or `null`) describing this state.
   ///
-  /// Called only when the state changed. The encoded JSON may have at most 64 nesting levels and
-  /// 204,800 characters; larger states are dropped and reported in debug builds.
+  /// For a provider's state it is called when the state is written into a batch sent to native (a newer sample replaces
+  /// a value still waiting for its batch), and for an event's state once per `Coryn.addEvent` while recording has not
+  /// stopped. A provider's state JSON may have at most 204,800 characters and 64 nesting levels: a longer one is
+  /// recorded as a failure of its provider and, if it is the first failure of an id registered without a break, handed
+  /// to `FlutterError.reportError` (Flutter's default handler prints nothing in release builds; an app's
+  /// `FlutterError.onError` still receives it), a deeper one is sent and the Android SDK records it as a failure of its
+  /// provider. For an event's state, a `toJson` that throws (or a value `jsonEncode` rejects) is handed to
+  /// `FlutterError.reportError` every time and the event is sent without a state; a state whose JSON exceeds the
+  /// Android SDK's size or nesting limit makes Android drop the whole event.
   Object? toJson();
 }
 
 /// Supplies the current value of a state.
 ///
-/// [getState] runs on the UI isolate at most every 100 ms while the app is visible (every second while it is in the
-/// background), so it must be cheap and synchronous. Return the same instance while nothing changed: `identical` is
-/// checked before `==`.
+/// While a session records, [getState] runs on the UI isolate at most every 100 ms while the app is visible (every
+/// second while it is in the background), so it must be cheap and synchronous. Return the same instance while nothing
+/// changed: `identical` is checked before `==`.
 abstract interface class CorynStateProvider<S extends CorynState> {
   /// Current state, or `null` when the state is unavailable. Returning `null` ends the state on the timeline.
   ///
@@ -31,9 +38,7 @@ abstract interface class CorynStateProvider<S extends CorynState> {
 
 /// A [CorynStateProvider] backed by a callback.
 final class CorynCallbackStateProvider<S extends CorynState> implements CorynStateProvider<S> {
-  CorynCallbackStateProvider(this._getState, {void Function()? onProviderRemove})
-    // ignore: prefer_initializing_formals
-    : _onProviderRemove = onProviderRemove;
+  CorynCallbackStateProvider(this._getState, {this._onProviderRemove});
 
   final S? Function() _getState;
   final void Function()? _onProviderRemove;

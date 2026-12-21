@@ -1,43 +1,100 @@
 import 'dart:async';
-import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../capture/coryn_capture_scheduler.dart';
-import '../capture/coryn_screen_text.dart';
-import '../capture/coryn_touch_tracker.dart';
-import '../errors/coryn_app_errors.dart';
+import '../configuration.dart';
+import '../core/servicelocator/coryn_service_locator.dart';
+import '../core/uitree/coryn_privacy_boundary_query.dart';
 import '../errors/coryn_error_reporter.dart';
+import '../errors/service/coryn_sdk_failure_service.dart';
+import '../network/store/coryn_exchange_copy_store.dart';
+import '../platform/coryn_default_platform.dart';
 import '../platform/coryn_platform.dart';
-import '../platform/method_channel_coryn_platform.dart';
-import '../platform/noop_coryn_platform.dart';
 import '../screens/coryn_screen_registration.dart';
+import '../screens/model/coryn_screen_change_snapshot.dart';
+import '../screens/store/coryn_screen_store.dart';
+import '../state/coryn_state.dart';
 import '../state/coryn_state_sampler.dart';
+import '../ux/coryn_ux_monitor.dart';
+import 'coryn_impl.dart';
+import 'service/guard/coryn_capture_guard_service.dart';
+import 'service/session/coryn_session_listener_service.dart';
+import 'servicelocator/coryn_sdk_service_locator.dart';
 
-/// Wires the platform bridge, state sampler and capture scheduler of the root isolate.
-final class CorynRuntime
-    with WidgetsBindingObserver
-    implements CorynPlatformListener, CorynStateBatchSink, CorynTouchSink {
+/// Orchestrates the platform bridge, state sampler, capture scheduler, screen store/guards, failure service,
+/// and UX monitor of the root isolate.
+///
+/// Mirrors Android's `CorynOrchestratorImpl` + `CorynServiceLocator`: holds no slice-internal data structures of its
+/// own, delegating them to focused internal Services and in-RAM Stores.
+final class CorynRuntime with WidgetsBindingObserver implements CorynPlatformListener, CorynStateBatchSink {
   CorynRuntime._(this.platform) {
+    CorynSdkServiceLocator.bootstrap(platform);
+    CorynScreenStore.reset();
+    CorynExchangeCopyStore.clear();
+
+    _sessionTransport = CorynServiceLocator.get<CorynSessionTransport>();
+    _stateTransport = CorynServiceLocator.get<CorynStateTransport>();
+    _uxTransport = CorynServiceLocator.get<CorynUxTransport>();
+    _failureService = CorynServiceLocator.get<CorynSdkFailureService>();
+
     sampler = CorynStateSampler(this);
-    capture = CorynCaptureScheduler(platform, this);
-    touches = CorynTouchTracker(this);
+    capture = CorynCaptureScheduler(CorynServiceLocator.get<CorynCaptureTransport>(), _failureService);
+    _captureGuards = CorynCaptureGuardService(
+      screenTransport: CorynServiceLocator.get<CorynScreenTransport>(),
+      failures: _failureService,
+      ensureAttached: ensureAttached,
+      isRecordingStopped: () => _isRecordingStopped,
+      isBlocked: () => capture.isBlocked,
+      setBlocked: (bool isBlocked) {
+        capture.isBlocked = isBlocked;
+        ux.onRecordingStateChanged();
+      },
+      onOutOfMemory: capture.onOutOfMemory,
+    );
+    ux = CorynUxMonitor(
+      reportEvent: _reportUxEvent,
+      onNativeInterceptorInstalled: () => _callPlatform(() => _uxTransport.onApiInterceptorInstalled()),
+      onNativeRequestStarted: (int id) => _callPlatform(() => _uxTransport.onApiRequestStarted(id)),
+      // Balance a previously started request even after stop. This only sends its numeric ID.
+      onNativeRequestFinished: (int id) => _callPlatform(() => _uxTransport.onApiRequestFinished(id), cleanup: true),
+      onNativeCallFinished:
+          ({
+            required String? identity,
+            required String method,
+            required int sentAtUs,
+            required int answeredAtUs,
+            required bool isSuccessful,
+            required bool isJsonResponse,
+          }) => _callPlatform(
+            () => _uxTransport.onApiCallFinished(
+              identity: identity,
+              method: method,
+              sentAtUs: sentAtUs,
+              answeredAtUs: answeredAtUs,
+              isSuccessful: isSuccessful,
+              isJsonResponse: isJsonResponse,
+            ),
+          ),
+      activeScreenName: () => _isActiveInstance ? CorynScreenStore.activeScreenName : null,
+      isSamplingActive: () => _isUxSamplingActive,
+      privacyBoundaryQuery: CorynServiceLocator.get<CorynPrivacyBoundaryQuery>(),
+    );
   }
 
   /// Distinct SDK failure reasons attempted per isolate; failed attempts and later occurrences are not retried.
-  static const int maxReportedFailures = 20;
+  static const int maxReportedFailures = CorynSdkFailureService.maxReportedFailures;
 
   /// Stack lines sent per failure; native keeps 1,000 characters of a failure's details.
-  static const int maxStackLines = 20;
+  static const int maxStackLines = CorynSdkFailureService.maxStackLines;
 
   static CorynRuntime? _instance;
 
   /// The runtime of this isolate.
-  static CorynRuntime get instance => _instance ??= CorynRuntime._(_defaultPlatform());
+  static CorynRuntime get instance => _instance ??= CorynRuntime._(CorynDefaultPlatform.create());
 
   /// Replaces the runtime for tests.
   @visibleForTesting
@@ -47,279 +104,308 @@ final class CorynRuntime
     _instance = CorynRuntime._(platform);
   }
 
-  /// Only the root (UI) isolate records: other isolates have no UI and cannot receive native callbacks.
-  static CorynPlatform _defaultPlatform() {
-    final isAndroid = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
-    final isRecordingIsolate = isAndroid && ServicesBinding.rootIsolateToken != null;
-    return isRecordingIsolate ? MethodChannelCorynPlatform() : const NoopCorynPlatform();
-  }
-
   final CorynPlatform platform;
+  late final CorynSessionTransport _sessionTransport;
+  late final CorynStateTransport _stateTransport;
+  late final CorynUxTransport _uxTransport;
+  late final CorynSdkFailureService _failureService;
+  late final CorynCaptureGuardService _captureGuards;
+  final CorynSessionListenerService _sessionListeners = CorynSessionListenerService();
   late final CorynStateSampler sampler;
   late final CorynCaptureScheduler capture;
-  late final CorynTouchTracker touches;
-  final CorynScreenTextReader screenText = CorynScreenTextReader();
-  final List<void Function(String sessionId)> _sessionListeners = <void Function(String sessionId)>[];
+  late final CorynUxMonitor ux;
+
   Future<bool>? _attached;
   String? _sessionId;
+  bool _isDisposed = false;
   bool _isRecordingStopped = false;
+  bool _nativeStopped = false;
+  bool _isPaused = false;
+  bool _isUxBridgeSupported = false;
+  double? _nativeTargetFps;
+  AppLifecycleState? _lifecycleState;
+  bool _isCaptureEventSeen = false;
+  bool _isGeometryEventSeen = false;
+  bool _isSurfaceEventSeen = false;
+
+  /// Whether this runtime is still the active isolate instance and allowed to mutate shared process-scope stores.
+  bool get _isActiveInstance => !_isDisposed && identical(_instance, this);
+
+  bool get _isUxSamplingActive =>
+      _isActiveInstance &&
+      _isUxBridgeSupported &&
+      isRecording &&
+      !_isPaused &&
+      CorynScreenStore.allowVisuals &&
+      !capture.isBlocked;
+
+  /// A native terminal notification also retires reports queued before attach.
+  /// A local stop request alone preserves the order of earlier explicit calls.
+  bool get isNativeStopped => _nativeStopped;
 
   /// Id of the native session, once it started.
   String? get sessionId => _sessionId;
 
-  /// Attaches to the native plugin once per isolate and completes with whether native calls can be made. Safe to call
-  /// repeatedly.
+  bool get isRecording => _sessionId != null && !_isRecordingStopped;
+
+  /// Whether this isolate stopped for good. Native has stopped too and drops what is sent after the stop.
+  bool get isRecordingStopped => _isRecordingStopped;
+
+  /// Whether guards can still be asked: not on an unsupported platform and not after a terminal stop.
+  bool get isAskingCaptureGuards => platform.isSupported && !_isRecordingStopped;
+
+  /// Attaches to the native plugin once per isolate and completes with whether native calls can be made.
   Future<bool> ensureAttached() => _attached ??= _attach();
 
   /// Starts attaching for callers that do not wait; an attach failure was reported and reaches only awaiting callers.
   void attachInBackground() => ensureAttached().ignore();
 
-  /// Touch regions are tracked from here on; they cover the surface only when no scene of this isolate was submitted
-  /// yet.
   Future<bool> _attach() async {
     if (!platform.isSupported) return false;
     final binding = WidgetsFlutterBinding.ensureInitialized();
-    final isBeforeFirstScene = binding.rootElement == null;
     binding.addObserver(this);
     SchedulerBinding.instance.addPersistentFrameCallback((_) => _onFrame());
-    SchedulerBinding.instance.addTimingsCallback(_onFrameTimings);
-    GestureBinding.instance.pointerRouter.addGlobalRoute(_onPointerEvent);
-    _isPointerRouteAdded = true;
     _applyLifecycle(binding.lifecycleState);
     final CorynNativeStatus status;
     try {
-      status = await platform.attach(this);
+      status = await _sessionTransport.attach(this);
     } on MissingPluginException catch (error) {
-      // An engine without registered plugins (custom add-to-app engine, a plain unit test): record nothing.
       logFailureOnce('attach', error);
       return false;
     } catch (error, stack) {
-      reportCallFailure('attach', error, stack);
+      logFailureOnce('attach', error);
+      reportFailure('call attach', error, stack);
       rethrow;
     }
-    touches.grantCoverage(isBeforeFirstScene && status.isSurfaceFresh);
     if (status.isRecordingStopped) {
       onRecordingStopped();
       return true;
     }
+    _isUxBridgeSupported = status.isUxBridgeSupported;
+    ux.onAttached(isSupported: _isUxBridgeSupported);
     if (!_isGeometryEventSeen) capture.geometryRevision = status.geometryRevision;
     if (!_isSurfaceEventSeen) capture.isSurfaceLive = status.isSurfaceLive;
     final targetFps = status.captureTargetFps;
-    if (targetFps != null && !_isRecordingStopped && !_isCaptureEventSeen) capture.start(targetFps);
+    if (!_isRecordingStopped && !_isCaptureEventSeen) {
+      _nativeTargetFps = targetFps;
+      capture.captureRun = status.captureRun;
+    }
+    _applyScreenRecordingPolicy();
     final sessionId = status.sessionId;
     if (sessionId != null) onRecordingStarted(sessionId);
     return true;
   }
 
-  final Set<String> _loggedFailures = <String>{};
-  bool _isInitialized = false;
-
-  /// Screens whose registration failed before `Coryn.init` (native rejects them); registered once after init.
-  final Set<CorynScreenRegistration> _screensAwaitingInit = <CorynScreenRegistration>{};
-
-  /// Remembers [registration] for one retry after `Coryn.init`. Failures after init are final; a registration that
-  /// already ended (before its failure arrived) is not remembered.
-  void registerAfterInit(CorynScreenRegistration registration) {
-    if (!_isInitialized && !registration.isUnregistered) _screensAwaitingInit.add(registration);
+  /// Screen recording policies & capture guard delegation.
+  void addScreenRecordingPolicy(Object owner, CorynScreenRecordingConfiguration policy) {
+    if (!_isActiveInstance) return;
+    if (CorynScreenStore.addPolicy(owner, policy)) _applyScreenRecordingPolicy();
   }
 
-  /// Screens waiting for `Coryn.init`, for tests.
-  @visibleForTesting
-  int get screensAwaitingInitCount => _screensAwaitingInit.length;
+  void removeScreenRecordingPolicy(Object owner) {
+    if (!_isActiveInstance) return;
+    if (CorynScreenStore.removePolicy(owner)) _applyScreenRecordingPolicy();
+  }
 
-  /// [registration] was unregistered; it is not registered after init.
-  void cancelAfterInit(CorynScreenRegistration registration) => _screensAwaitingInit.remove(registration);
+  void addCaptureGuard(Object owner, bool Function() isRestricting, VoidCallback onDropped) {
+    if (_isDisposed) return;
+    _captureGuards.addGuard(owner, isRestricting, onDropped);
+  }
 
-  /// Dart `Coryn.init` succeeded: register the screens that native rejected before it.
-  void onInitialized() {
-    if (_isInitialized) return;
-    _isInitialized = true;
-    final screens = List<CorynScreenRegistration>.of(_screensAwaitingInit);
-    _screensAwaitingInit.clear();
-    for (final screen in screens) {
-      screen.retryAfterInit();
+  void removeCaptureGuard(Object owner) => _captureGuards.removeGuard(owner);
+
+  void _applyScreenRecordingPolicy() {
+    final fps = _nativeTargetFps;
+    if (_isActiveInstance && !_isRecordingStopped && CorynScreenStore.allowVisuals && fps != null) {
+      capture.start(fps);
+    } else {
+      capture.stop();
     }
+    ux.onRecordingStateChanged();
   }
 
-  /// Fire-and-forget calls never surface errors (native rejects calls before `Coryn.init`; an uncaught error would also
-  /// reach the error hooks of `Coryn.init`, which record it with another call). Debug builds print the first failure
-  /// per call.
-  void logFailureOnce(String call, Object error) {
-    if (kReleaseMode || !_loggedFailures.add(call)) return;
-    debugPrint('Coryn: $call failed: $error');
+  void addScreen(CorynScreenRegistrationImpl registration) {
+    if (!_isActiveInstance) return;
+    final result = CorynScreenStore.addScreen(registration);
+    if (result.visualsChanged) _applyScreenRecordingPolicy();
+    _notifyScreenChange(result.snapshot);
   }
 
-  /// A platform call failed. Native reports its own failures ([PlatformException]) and a missing plugin is expected, so
-  /// only a failure before native handled the call (codec, channel) is reported here.
-  void reportCallFailure(String call, Object error, StackTrace stack) {
-    logFailureOnce(call, error);
-    final isHandledByNative = error is PlatformException || error is MissingPluginException;
-    if (!isHandledByNative) reportFailure('call $call', error, stack);
+  void raiseScreen(CorynScreenRegistrationImpl registration) {
+    if (!_isActiveInstance) return;
+    final snapshot = CorynScreenStore.raiseScreen(registration);
+    if (snapshot != null) _notifyScreenChange(snapshot);
   }
 
-  /// Runs an awaited platform call: its failure is reported like [reportCallFailure] and still reaches the caller.
-  Future<T> reportingFailures<T>(String call, Future<T> Function() action) async {
-    try {
-      return await action();
-    } catch (error, stack) {
-      reportCallFailure(call, error, stack);
-      rethrow;
-    }
+  /// The screens registered after [registration], in order.
+  List<CorynScreenRegistrationImpl> screensAbove(CorynScreenRegistrationImpl registration) =>
+      _isActiveInstance ? CorynScreenStore.screensAbove(registration) : const <CorynScreenRegistrationImpl>[];
+
+  /// The members of [screens] still registered, in order.
+  List<CorynScreenRegistrationImpl> registeredIn(Set<CorynScreenRegistrationImpl> screens) =>
+      _isActiveInstance ? CorynScreenStore.registeredIn(screens) : const <CorynScreenRegistrationImpl>[];
+
+  void removeScreen(CorynScreenRegistrationImpl registration) {
+    if (!_isActiveInstance) return;
+    final snapshot = CorynScreenStore.removeScreen(registration);
+    if (snapshot != null) _notifyScreenChange(snapshot);
   }
 
-  final Set<String> _reportedFailures = <String>{};
-
-  /// Sends each reason once per isolate, at most [maxReportedFailures], straight to the platform (also when attach
-  /// failed). Non-release builds also hand it to [FlutterError.reportError]. Reporting is terminal: nothing here throws
-  /// or is reported again.
-  @override
-  void reportFailure(String reason, Object? error, StackTrace? stack) {
-    final isNew = _reportedFailures.length < maxReportedFailures && _reportedFailures.add(reason);
-    if (!isNew || !platform.isSupported) return;
-    try {
-      final frames = stack?.toString().split('\n').where((String line) => line.trim().isNotEmpty).take(maxStackLines);
-      platform.reportFailure(reason, error?.runtimeType.toString(), frames?.join('\n')).ignore();
-      if (!kReleaseMode) _presentFailure(reason, error, stack);
-    } catch (_) {
-      // A failing platform call or error handler: reporting must not fail its caller.
-    }
-  }
-
-  static void _presentFailure(String reason, Object? error, StackTrace? stack) {
-    FlutterError.reportError(
-      FlutterErrorDetails(
-        exception: error ?? StateError('Coryn SDK failure: $reason'),
-        stack: stack,
-        library: 'coryn_replay',
-        context: ErrorDescription('in the Coryn SDK ($reason)'),
-      ),
+  void _notifyScreenChange(CorynScreenChangeSnapshot snapshot) {
+    ux.onScreenChanged(
+      snapshot.previousScreenName,
+      snapshot.currentScreenName,
+      screenIgnored: snapshot.frontIgnoredIssues,
     );
   }
 
-  void _dispose() {
-    capture.stop();
-    sampler.clear();
-    if (_attached == null) return;
-    WidgetsBinding.instance.removeObserver(this);
-    if (!_isPointerRouteAdded) return;
-    GestureBinding.instance.pointerRouter.removeGlobalRoute(_onPointerEvent);
-    SchedulerBinding.instance.removeTimingsCallback(_onFrameTimings);
-  }
+  /// Active screen recording policies, for tests.
+  @visibleForTesting
+  int get screenRecordingPolicyCount => _isActiveInstance ? CorynScreenStore.screenRecordingPolicyCount : 0;
 
-  bool _isPointerRouteAdded = false;
-
-  void _onFrame() {
-    capture.onFrame();
-    try {
-      touches.onFrame(capture.root, SchedulerBinding.instance.currentSystemFrameTimeStamp);
-    } catch (error, stack) {
-      touches.markFailed();
-      reportFailure('touch: frame', error, stack);
-    }
-  }
-
-  void _onFrameTimings(List<ui.FrameTiming> timings) {
-    try {
-      touches.onFrameTimings(timings);
-    } catch (error, stack) {
-      touches.markFailed();
-      reportFailure('touch: timings', error, stack);
-    }
-  }
-
-  void _onPointerEvent(PointerEvent event) {
-    try {
-      touches.handleEvent(event, capture.root);
-    } catch (error, stack) {
-      touches.markFailed();
-      reportFailure('touch: event', error, stack);
-    }
-  }
-
-  @override
-  bool get isRecording => _sessionId != null && !_isRecordingStopped;
-
-  @override
-  void sendTouch(int action, int actionPointer, List<num> pointers, int eventTimeMs) {
-    platform.sendTouch(action, actionPointer, pointers, eventTimeMs).catchError((Object error, StackTrace stack) {
-      reportCallFailure('touch', error, stack);
-    });
-  }
-
-  /// Answers with the visible text of the captured root (none without a root). A failed read is not answered, so
-  /// native drops its last sample when the request expires.
-  @override
-  void onScreenTextRequest(int requestId) {
-    final root = capture.root;
-    final List<List<Object>> items;
-    try {
-      items = root == null || !root.attached ? const <List<Object>>[] : screenText.read(root, capture.frameCount);
-    } catch (error, stack) {
-      reportFailure('screen text: read', error, stack);
-      return;
-    }
-    platform.sendScreenText(requestId, items).catchError((Object error, StackTrace stack) {
-      reportCallFailure('screenText', error, stack);
-    });
-  }
-
-  /// Calls [listener] once the native session started (immediately when it already has); never after a terminal stop.
-  void addSessionListener(void Function(String sessionId) listener) {
-    final sessionId = _sessionId;
-    if (sessionId != null) {
-      _notifySessionListener(listener, sessionId);
-      return;
-    }
-    if (_isRecordingStopped) return;
-    _sessionListeners.add(listener);
-  }
+  @visibleForTesting
+  int get captureGuardCount => _captureGuards.guardCount;
 
   /// Listeners waiting for a session, for tests.
   @visibleForTesting
-  int get sessionListenerCount => _sessionListeners.length;
+  int get sessionListenerCount => _sessionListeners.listenerCount;
+
+  /// Runs a Dart `Coryn.init`.
+  Future<void> initialize(String apiKey, CorynConfiguration? configuration) async {
+    if (!await ensureAttached()) return;
+    const coryn = CorynImpl();
+    CorynErrorReporter.install(
+      includeMessages: configuration?.includeErrorMessages ?? false,
+      isRecordingStopped: () => isRecordingStopped,
+      addEvent: (String eventId, CorynState state) => coryn.addEvent(eventId, state: state),
+    );
+    await _sessionTransport.init(apiKey, configuration);
+  }
+
+  void logFailureOnce(String call, Object error) => _failureService.logFailureOnce(call, error);
+
+  @override
+  void reportFailure(String reason, Object? error, StackTrace? stack) =>
+      _failureService.reportFailure(reason, error, stack);
+
+  /// Calls [listener] once the native session started (immediately when it already has); never after a terminal stop.
+  /// Returns the token of a listener that waits, for [removeSessionListener].
+  int? addSessionListener(void Function(String sessionId) listener) =>
+      _sessionListeners.addListener(listener, currentSessionId: _sessionId, isRecordingStopped: _isRecordingStopped);
+
+  void removeSessionListener(int token) => _sessionListeners.removeListener(token);
+
+  /// A throwing listener must not keep the others from hearing about the session.
+  static void notifySessionListener(void Function(String sessionId) listener, String sessionId) =>
+      CorynSessionListenerService.notifyListener(listener, sessionId);
+
+  /// Runs [call], the native `stopRecording` or `eraseAllData`, and stops this isolate for good right after [call]
+  /// queued its native call, so a call made by a provider's `onProviderRemove` follows the stop.
+  Future<T> stopping<T>(Future<T> Function() call) {
+    final result = call();
+    onStopRequested();
+    return result;
+  }
 
   /// Dart's `stopRecording` is terminal in the native SDK: stop producing captures and states for good. Nothing records
   /// from now on, also before native confirms the stop with `recordingStopped`.
   void onStopRequested() {
     _isRecordingStopped = true;
+    if (_isActiveInstance) CorynExchangeCopyStore.clear();
+    _captureGuards.cancelRetries();
+    _captureGuards.dropGuards();
     _sessionId = null;
+    _nativeTargetFps = null;
     capture.stop();
     sampler.stop();
+    ux.onRecordingStateChanged();
+  }
+
+  void _dispose() {
+    final wasActive = _isActiveInstance;
+    _isDisposed = true;
+    _isRecordingStopped = true;
+    if (wasActive) CorynExchangeCopyStore.clear();
+    _captureGuards.cancelRetries();
+    _nativeTargetFps = null;
+    capture.stop();
+    sampler.clear();
+    ux.dispose();
+    if (_attached == null) return;
+    WidgetsBinding.instance.removeObserver(this);
+  }
+
+  void _reportUxEvent(String eventId, {int timePassedMs = 0, int? durationMs}) {
+    if (!_isUxSamplingActive || CorynScreenStore.isFrontEventIgnored(eventId)) return;
+    _callPlatform(() => _uxTransport.reportUxEvent(eventId, timePassedMs: timePassedMs, durationMs: durationMs));
+  }
+
+  void _callPlatform(Future<void> Function() call, {bool cleanup = false}) {
+    if (!platform.isSupported) return;
+    unawaited(
+      ensureAttached()
+          .then((bool ok) {
+            if (!ok || (_nativeStopped && !cleanup)) return null;
+            return call();
+          })
+          .catchError((Object error, StackTrace stack) {
+            logFailureOnce('ux', error);
+          }),
+    );
+  }
+
+  void _onFrame() {
+    if (_isRecordingStopped) return;
+    // Counted before the SDK's own work below, which must not make a frame finished before a press's response deadline
+    // look late. It runs no app code and reports nothing; a guard that blocks captures still clears pending presses.
+    ux.onFrameProduced();
+    if (!_captureGuards.applyGuardsOnFrame()) return;
+    capture.onFrame();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) => _applyLifecycle(state);
 
-  /// Capture also pauses while inactive (Android's onPause): onStop hides the view right after sending `paused`, and an
-  /// image snapshot taken without a surface can fault natively (Impeller's OpenGL ES backend).
+  @override
+  void didHaveMemoryPressure() => capture.onMemoryPressure();
+
+  /// Inactive windows can still be visible (PiP, split screen or an overlay), as with native View capture. Surface
+  /// readiness gates snapshots independently; hidden, paused and detached apps stop capturing. Going from resumed to
+  /// inactive answers presses on enabled controls still waiting for a response: a system sheet or permission dialog
+  /// may have covered the app.
   void _applyLifecycle(AppLifecycleState? state) {
+    if (_lifecycleState == AppLifecycleState.resumed && state == AppLifecycleState.inactive) {
+      ux.tapDetector.onAppInactive();
+    }
+    _lifecycleState = state;
     final isPaused = switch (state) {
       AppLifecycleState.hidden || AppLifecycleState.paused || AppLifecycleState.detached => true,
       AppLifecycleState.resumed || AppLifecycleState.inactive || null => false,
     };
+    _isPaused = isPaused;
     sampler.isPaused = isPaused;
-    capture.isPaused = isPaused || state == AppLifecycleState.inactive;
+    capture.isPaused = isPaused;
+    ux.onRecordingStateChanged();
   }
 
   /// A capture start or stop that arrived while attaching is newer than the attach reply's capture rate.
-  bool _isCaptureEventSeen = false;
-
   @override
-  void onCaptureStart(double targetFps) {
+  void onCaptureStart(double targetFps, int run) {
     _isCaptureEventSeen = true;
     if (_isRecordingStopped) return;
-    capture.start(targetFps);
+    _nativeTargetFps = targetFps;
+    capture.captureRun = run;
+    _applyScreenRecordingPolicy();
   }
 
   @override
   void onCaptureStop() {
     _isCaptureEventSeen = true;
-    capture.stop();
+    _nativeTargetFps = null;
+    _applyScreenRecordingPolicy();
   }
 
   /// A geometry event that arrived while attaching is newer than the attach reply's revision.
-  bool _isGeometryEventSeen = false;
-
   @override
   void onCaptureInvalidate(int geometryRevision) {
     _isGeometryEventSeen = true;
@@ -330,13 +416,10 @@ final class CorynRuntime
   void onCaptureReady() => capture.onNativeReady();
 
   /// A surface event that arrived while attaching is newer than the attach reply's snapshot.
-  bool _isSurfaceEventSeen = false;
-
   @override
   void onSurfaceLive(bool isLive) {
     _isSurfaceEventSeen = true;
     capture.isSurfaceLive = isLive;
-    if (!isLive) touches.onSurfaceDiscarded();
   }
 
   /// The native session started: sample providers from now on. A start that native announced before this isolate's
@@ -346,29 +429,9 @@ final class CorynRuntime
     if (!_isRecordingStopped) {
       _sessionId = sessionId;
       sampler.isRecording = true;
+      ux.onRecordingStateChanged();
     }
-    final listeners = List<void Function(String sessionId)>.of(_sessionListeners);
-    _sessionListeners.clear();
-    for (final listener in listeners) {
-      _notifySessionListener(listener, sessionId);
-    }
-  }
-
-  /// A throwing listener must not keep the others from hearing about the session.
-  static void _notifySessionListener(void Function(String sessionId) listener, String sessionId) {
-    try {
-      listener(sessionId);
-    } catch (error, stack) {
-      presentAppError(
-        FlutterErrorDetails(
-          exception: error,
-          stack: stack,
-          library: 'coryn_replay',
-          context: ErrorDescription('in an onRecordingStarted listener'),
-          silent: kReleaseMode,
-        ),
-      );
-    }
+    _sessionListeners.notifyAll(sessionId);
   }
 
   /// The native recorder stopped, possibly not on Dart's request (critical error, remote disablement). A native stop
@@ -376,6 +439,7 @@ final class CorynRuntime
   /// providers are removed (and notified) and later registrations are refused.
   @override
   void onRecordingStopped() {
+    _nativeStopped = true;
     _sessionId = null;
     _sessionListeners.clear();
     onStopRequested();
@@ -384,6 +448,6 @@ final class CorynRuntime
   @override
   Future<bool> sendStateBatch(Uint8List batch) async {
     final isAttached = await ensureAttached();
-    return isAttached && await platform.sendStateBatch(batch);
+    return isAttached && !_isRecordingStopped && await _stateTransport.sendStateBatch(batch);
   }
 }

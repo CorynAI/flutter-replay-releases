@@ -1,5 +1,6 @@
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
@@ -15,19 +16,20 @@ class CorynRoot extends SingleChildRenderObjectWidget {
   @override
   RenderCorynRoot createRenderObject(BuildContext context) {
     CorynRuntime.instance.attachInBackground();
-    return RenderCorynRoot(flutterView: View.of(context));
+    return RenderCorynRoot(flutterView: View.of(context), rootElement: context as Element);
   }
 
   @override
   void updateRenderObject(BuildContext context, RenderCorynRoot renderObject) {
-    renderObject.flutterView = View.of(context);
+    renderObject
+      ..flutterView = View.of(context)
+      ..rootElement = context as Element;
   }
 }
 
 /// Render object of [CorynRoot]: a repaint boundary whose layer the capture rebuilds.
 class RenderCorynRoot extends RenderProxyBox {
-  // ignore: prefer_initializing_formals
-  RenderCorynRoot({required ui.FlutterView flutterView}) : _flutterView = flutterView;
+  RenderCorynRoot({required this._flutterView, this._rootElement});
 
   ui.FlutterView get flutterView => _flutterView;
   ui.FlutterView _flutterView;
@@ -37,20 +39,56 @@ class RenderCorynRoot extends RenderProxyBox {
     markNeedsPaint();
   }
 
+  Element? _rootElement;
+  set rootElement(Element? value) {
+    _rootElement = value;
+    if (attached && value != null && identical(CorynRuntime.instance.capture.root, this)) {
+      CorynRuntime.instance.ux.attachRoot(value, this);
+    }
+  }
+
   @override
   bool get isRepaintBoundary => true;
 
   /// The layer of the last composited frame, or `null` before the first paint.
   OffsetLayer? get captureLayer => layer as OffsetLayer?;
 
+  bool _isRoutingPointers = false;
+
+  void _handlePointerEvent(PointerEvent event) {
+    final ux = CorynRuntime.instance.ux;
+    if (event is PointerDownEvent) {
+      ux.handlePointerDown(event);
+    } else if (event is PointerMoveEvent) {
+      ux.handlePointerMove(event);
+    } else if (event is PointerUpEvent) {
+      ux.handlePointerUp(event);
+    } else if (event is PointerCancelEvent) {
+      ux.handlePointerCancel(event);
+    }
+  }
+
   @override
   void attach(PipelineOwner owner) {
     super.attach(owner);
-    CorynRuntime.instance.capture.attachRoot(this);
+    final capture = CorynRuntime.instance.capture;
+    capture.attachRoot(this);
+    if (!identical(capture.root, this) || !CorynRuntime.instance.platform.isSupported) return;
+    _isRoutingPointers = true;
+    GestureBinding.instance.pointerRouter.addGlobalRoute(_handlePointerEvent);
+    final element = _rootElement;
+    if (element != null) {
+      CorynRuntime.instance.ux.attachRoot(element, this);
+    }
   }
 
   @override
   void detach() {
+    if (_isRoutingPointers) {
+      GestureBinding.instance.pointerRouter.removeGlobalRoute(_handlePointerEvent);
+      _isRoutingPointers = false;
+    }
+    CorynRuntime.instance.ux.detachRoot(this);
     CorynRuntime.instance.capture.detachRoot(this);
     super.detach();
   }

@@ -1,174 +1,211 @@
-import 'dart:async';
-import 'dart:convert';
-
-import 'package:flutter/foundation.dart';
-
 import 'capture/coryn_capture_stats.dart';
 import 'configuration.dart';
-import 'errors/coryn_app_errors.dart';
-import 'errors/coryn_error_reporter.dart';
-import 'internal/coryn_runtime.dart';
+import 'internal/coryn_impl.dart';
 import 'network/coryn_api_request.dart';
+import 'screens/coryn_screen_arguments.dart';
 import 'screens/coryn_screen_registration.dart';
 import 'state/coryn_state.dart';
+import 'ux/coryn_ux_issue.dart';
 
 /// Entry point of the Coryn Session Replay SDK for Flutter. Mirrors the Android `Coryn` facade.
 ///
-/// Android only for now: on other platforms every call is a no-op and the widgets only render their child. Only the
-/// root (UI) isolate records; in other isolates (`compute`, `Isolate.run`) every call is a no-op too.
+/// Android only for now: on other platforms nothing is recorded. Every call returns at once, `CorynRoot` only adds a
+/// repaint boundary, the other widgets only render their child, and a `CorynNavigatorObserver` still calls the app's
+/// naming, argument and configuration callbacks. Only the root (UI) isolate records; in other isolates (`compute`,
+/// `Isolate.run`) every call is a no-op too.
+///
+/// Call [init] first, on every app start. A call that reaches native and needs it initialised ([startRecording],
+/// [stopRecording], [registerScreen] and the screen widgets, [addEvent], [addApiRequest], [showToast], [setUserId],
+/// [eraseAllData]) made before init crashes the app, as in the Android SDK. [debugStats] needs no init, and
+/// [provideState] and [removeState] only register in Dart until a recording starts.
 abstract final class Coryn {
-  static CorynRuntime get _runtime => CorynRuntime.instance;
+  static const CorynImpl _impl = CorynImpl();
 
   /// Whether this platform records sessions.
-  static bool get isSupported => _runtime.platform.isSupported;
+  static bool get isSupported => _impl.isSupported;
 
-  /// Initialises the SDK with [apiKey]. The first `init` in a process wins, including a native `Coryn.init` in
-  /// `Application.onCreate` (recommended: it also covers crashes before the Flutter engine starts).
+  /// Initialises the SDK with [apiKey]. The first `init` in a process wins, including the native `CorynFlutter.init`
+  /// in `Application.onCreate` (recommended: it also covers crashes before the Flutter engine starts). Calling that
+  /// needs the app module to depend on `ai.coryn.replay.internal:flutter` itself, at the version this plugin pins: the
+  /// plugin's own dependency is not on the app's compile classpath. The first init of the process fixes the native API
+  /// key and settings: a later call does not change them, but still hands native this engine's current Activity. In
+  /// each attached engine's root isolate, the first call installs the error hooks, before its native init, and fixes
+  /// that isolate's [CorynConfiguration.includeErrorMessages], so an app with several engines passes the same value in
+  /// each; later calls leave both as they are. A call from a non-root isolate, or in an engine without the plugin,
+  /// completes without installing them. Either init entry point satisfies the native prerequisite of the other calls;
+  /// a Dart call adds, per engine, the Dart error hooks with their [CorynConfiguration.includeErrorMessages] and hands
+  /// native the engine's current Activity.
+  ///
+  /// The future completes without a native init where there is no plugin or the platform is unsupported, and with an
+  /// error when the plugin attach fails (a malformed attach reply). Otherwise it completes once the native init call
+  /// returned; native storage work may still be pending. As in the Android SDK, an exception the native init throws
+  /// (an invalid configuration, for example) crashes the app.
+  /// `CorynFlutter.init(application, apiKey)` uses the native defaults and
+  /// `CorynFlutter.init(application, apiKey, networkBaseUrl)` sets a self-hosted URL; no native overload takes the
+  /// other [CorynConfiguration] settings (metered uploads, pre-erase, Log Viewer indicator), so an app that needs them
+  /// initialises from Dart only.
   ///
   /// It also records uncaught Dart errors as `FlutterError` events by chaining `FlutterError.onError` and
   /// `PlatformDispatcher.instance.onError`; call it after other error reporters set theirs. Messages are recorded only
   /// with [CorynConfiguration.includeErrorMessages]. At most 10 errors are recorded in each one-second window; all of
   /// them still reach the previous handlers.
-  static Future<void> init(
-    String apiKey, {
-    CorynConfiguration? configuration,
-    CorynCaptureOptions captureOptions = const CorynCaptureOptions(),
-  }) async {
-    _runtime.capture.options = captureOptions;
-    if (!await _runtime.ensureAttached()) return;
-    CorynErrorReporter.install(includeMessages: configuration?.includeErrorMessages ?? false);
-    await _runtime.reportingFailures('init', () => _runtime.platform.init(apiKey, configuration));
-    _runtime.onInitialized();
-  }
+  ///
+  /// The previous `PlatformDispatcher.instance.onError` handler is then called in the zone in which `init` ran, not in
+  /// the one in which it was set: call `init` in the zone where the other reporter set its handler, or have that
+  /// handler bound to its zone (`Zone.current.bindBinaryCallback`) when it is set.
+  static Future<void> init(String apiKey, {CorynConfiguration? configuration}) =>
+      _impl.init(apiKey, configuration: configuration);
 
-  /// Requests recording. The first request in a process wins. [onRecordingStarted] receives the session id once the
-  /// native session starts (immediately if it already has), for correlation with other analytics.
+  /// Requests recording. The first request in a process wins, also over a native start from the host app or another
+  /// engine: the [configuration] of a later request, [CorynRecordingConfiguration.ignoredUxIssues] included, is not
+  /// applied. [onRecordingStarted] receives the session id once the native session starts (immediately if it already
+  /// has), for correlation with other analytics. If the request fails, the future completes with its error and
+  /// [onRecordingStarted] is dropped unless it has already run.
+  ///
+  /// [configuration] is copied when this is called, so later changes to its collections have no effect.
   static Future<void> startRecording({
     String? delayReason,
     CorynRecordingConfiguration? configuration,
     void Function(String sessionId)? onRecordingStarted,
-  }) async {
-    if (!await _runtime.ensureAttached()) return;
-    if (onRecordingStarted != null) _runtime.addSessionListener(onRecordingStarted);
-    await _runtime.reportingFailures(
-      'startRecording',
-      () => _runtime.platform.startRecording(delayReason, configuration),
-    );
-  }
+  }) => _impl.startRecording(
+    delayReason: delayReason,
+    configuration: configuration,
+    onRecordingStarted: onRecordingStarted,
+  );
 
   /// Stops recording; what was recorded is kept. Recording cannot be restarted in this process (native contract).
-  static Future<void> stopRecording([String? reason]) async {
-    try {
-      if (await _runtime.ensureAttached()) {
-        await _runtime.reportingFailures('stopRecording', () => _runtime.platform.stopRecording(reason));
-      }
-    } finally {
-      _runtime.onStopRequested();
-    }
-  }
-
-  /// Sets the ID of the signed-in user of your app, so that the recordings of one person can be found and erased on
-  /// request. Pass an internal account ID, not an email, phone number or name, and `null` when the user signs out.
   ///
-  /// Every recording lists the user ID set when it started and every other distinct user ID set while it was recorded.
-  /// Setting the same ID again does nothing. More than 10 distinct user IDs in one recording cancel the recording.
-  static void setUserId(String? userId) {
-    if (!isSupported) return;
-    unawaited(_call('setUserId', () => _runtime.platform.setUserId(userId)));
-  }
+  /// Init must come first: [init], or `CorynFlutter.init` in `Application.onCreate`.
+  static Future<void> stopRecording([String? reason]) => _impl.stopRecording(reason);
+
+  /// Sets the ID of the signed-in user of your app, so that the sessions in which a person was signed in can be found
+  /// and erased on request. Pass an internal account ID, not an email, phone number or name, and `null` when the user
+  /// signs out.
+  ///
+  /// The ID identifies sessions, not data inside a session: a request to erase a user's data removes every whole
+  /// session in which that ID was set, including what was recorded in it before or after the ID was set. The ID is
+  /// recorded as a State of the session, from the moment it is set until another ID or `null` is set. A recording
+  /// carries it only when it is set or changed during that recording; the first recording of a session carries the ID
+  /// the session starts with. Setting the same ID again does nothing, so it can be called at every app start or
+  /// sign-in. It does not count toward the recording size limit and is always recorded. Where it might not be, the call
+  /// is refused: when it could give one recording (15 seconds) more than 10 user IDs, calls not yet applied and the ID
+  /// the first recording of a session starts with included and sign-outs not counted, or when the ID is longer than
+  /// 1,024 characters, counted as `String.length` counts them. A refused call stops recording. The session that was
+  /// recording is deleted from the device, and nothing more of it is uploaded but a request that was already being
+  /// sent; what it uploaded before stays. When 100 sessions already wait for that deletion, or the session cannot be
+  /// stored as one waiting for it, everything the SDK stored on the device is erased instead, as [eraseAllData] does.
+  /// Before [startRecording] a refused call keeps recording from starting.
+  /// It may be called before [startRecording]: the session then starts with that ID.
+  ///
+  /// Before presenting any information of a new user, `await setUserId(id)` and present it only after the returned
+  /// future has completed; at sign-out, `await setUserId(null)` before showing the signed-out state. Data that is shown
+  /// before the ID is set is already being recorded: if the session ends or the process dies before the ID is recorded,
+  /// or a recording that holds that data is rolled over and uploaded and the ID is never set, that data sits in a
+  /// session that carries no ID and cannot be found by a request to erase that user's data. The SDK does not enforce
+  /// this order: awaiting creates no capture boundary inside the SDK, and UI captures, events and states are recorded
+  /// at their own time, with nothing held back, dropped or re-attributed around the call. Keeping the order is the
+  /// app's part, and awaiting the future is how the app keeps it.
+  ///
+  /// The future completes once the plugin has attached and the native `Coryn.setUserId` has returned: native has then
+  /// taken the ID, dated at that moment, and writes it to the recording on its own recorder thread, unless it refused
+  /// the call as described above. It never completes with an error, and it also completes, without setting the ID,
+  /// where the call cannot reach the native SDK: outside the root (UI) isolate, where every Coryn call is a no-op, or
+  /// where the plugin could not attach. A channel failure after attach also completes the future without
+  /// confirming that native received the ID. Call it from the root isolate after init ([init], or `CorynFlutter.init` in
+  /// `Application.onCreate`); the plugin hands it to the native SDK on the Android main thread. Do not call it from a
+  /// [CorynStateProvider].
+  static Future<void> setUserId(String? userId) => _impl.setUserId(userId);
+
+  /// Deletes what the SDK stored on this device: recordings, UI captures, crash and duration data, diagnostics and
+  /// launch history. Cached feature flags and the last invalid API key remain. It does not delete server data, the
+  /// app's own data or system logs. Init must come first: [init], or `CorynFlutter.init` in `Application.onCreate`.
+  ///
+  /// It first cancels the ongoing recording and stops uploads for the rest of the app process: recording cannot be
+  /// started again until the next app start. Then it persists an erase-pending flag and completes with `true` once that
+  /// flag is written: from then on no new upload of data recorded so far starts, and if the deletion does not finish in
+  /// this process, the next app start repeats it before any upload. An upload already in flight may still reach the
+  /// server. `false` means the erasure could not be scheduled and nothing is guaranteed; call it again. It is also
+  /// `false` where there is no plugin or the plugin attach failed.
+  static Future<bool> eraseAllData() => _impl.eraseAllData();
 
   /// Id of the current native session, once it started.
-  static String? get sessionId => _runtime.sessionId;
+  static String? get sessionId => _impl.sessionId;
 
   /// Whether a native session is recording now, as far as this isolate knows (always `false` outside the root
-  /// isolate). HTTP integrations skip all work while it is `false`, like the Android OkHttp interceptor.
-  static bool get isRecording {
-    if (!isSupported) return false;
-    _runtime.attachInBackground();
-    return _runtime.sessionId != null;
-  }
+  /// isolate). HTTP integrations record nothing and take no request body while it is `false`, like the Android OkHttp
+  /// interceptor. The Dio interceptor still keeps its bookkeeping for an options object sent then: it marks the object
+  /// so that later exchanges of it are recorded with endpoint and method only, and drops the attempts and bodies it
+  /// kept for it.
+  static bool get isRecording => _impl.isRecording;
 
   /// Registers a screen until [CorynScreenRegistration.unregister]. Prefer `CorynNavigatorObserver` or `CorynScreen`.
+  /// Init must come first: [init], or `CorynFlutter.init` in `Application.onCreate`.
+  ///
+  /// While the screen is registered, [enableTouchRecording] and [enableUiCapturesRecording] combine with AND with the
+  /// `CorynRecordingConfiguration` passed to `Coryn.startRecording` and with every other registered screen: a screen
+  /// can only turn recording off. Without screens the recording configuration decides; a `CorynNavigatorObserver` route
+  /// that restricts UI captures blocks UI captures while it is drawn, and touches once the Android SDK has applied that
+  /// block (not with an Android SDK of 1.1.139 or earlier; see its doc). Touches need UI captures:
+  /// [enableUiCapturesRecording] `false` turns touches off too.
+  ///
+  /// With [enableUiCapturesRecording] `false`, UI captures are blocked in Dart from the registration until, after
+  /// [CorynScreenRegistration.unregister], native has answered every call for the screen. Android blocks
+  /// touch recording once it has accepted a registration with either flag `false`, a short time later also during a
+  /// recording, and this returns before that: for such a registration, with a working Android plugin, await
+  /// [CorynScreenRegistration.acknowledged] before showing what must not be recorded. With both flags `true` (the
+  /// default) the screen restricts nothing.
   ///
   /// [isDialog] tells whether the screen is a dialog or a bottom sheet shown above another screen.
-  /// [arguments] values must be `String`, `num` or `bool`; they are recorded as-is, so never pass private data.
-  static CorynScreenRegistration registerScreen(String name, {required bool isDialog, Map<String, Object>? arguments}) {
-    return CorynScreenRegistration.register(_runtime, name, isDialog, arguments);
-  }
+  /// [arguments] are copied at registration and recorded unredacted, so never pass private data (see
+  /// [CorynScreenArguments] for when Android records them as unreadable).
+  ///
+  /// [ignoredUxIssues] are not reported while the screen is in front (see
+  /// [CorynScreenRecordingConfiguration.ignoredUxIssues]); copied at registration. They only add to what the recording
+  /// ignores: a type ignored by `CorynRecordingConfiguration.ignoredUxIssues` stays ignored.
+  static CorynScreenRegistration registerScreen(
+    String name, {
+    required bool isDialog,
+    CorynScreenArguments? arguments,
+    bool enableTouchRecording = true,
+    bool enableUiCapturesRecording = true,
+    Iterable<CorynRecordingUxIssue> ignoredUxIssues = const <CorynRecordingUxIssue>[],
+  }) => _impl.registerScreen(
+    name,
+    isDialog: isDialog,
+    arguments: arguments,
+    enableTouchRecording: enableTouchRecording,
+    enableUiCapturesRecording: enableUiCapturesRecording,
+    ignoredUxIssues: ignoredUxIssues,
+  );
 
-  /// Adds (or replaces) the provider of [stateId]. Call [removeState] when it is no longer valid.
-  static void provideState(String stateId, CorynStateProvider<CorynState> provider) {
-    if (!isSupported) return;
-    _runtime.attachInBackground();
-    _runtime.sampler.provide(stateId, provider);
-  }
+  /// Adds (or replaces) the provider of [stateId]. Call [removeState] when it is no longer valid. On Android a
+  /// [stateId] longer than 1,024 UTF-8 bytes throws an [ArgumentError].
+  static void provideState(String stateId, CorynStateProvider<CorynState> provider) =>
+      _impl.provideState(stateId, provider);
 
   /// Removes the provider of [stateId]; its state ends on the timeline. With [provider], removes it only while it is
   /// still the provider of [stateId], so a newer registration of the same id stays (the native `expectedProvider`).
-  static void removeState(String stateId, {CorynStateProvider<CorynState>? provider}) {
-    if (!isSupported) return;
-    _runtime.sampler.remove(stateId, expected: provider);
-  }
+  static void removeState(String stateId, {CorynStateProvider<CorynState>? provider}) =>
+      _impl.removeState(stateId, provider: provider);
 
-  /// Adds an event, optionally with a [state]. [timePassed] says how long ago it happened.
-  static void addEvent(String eventId, {CorynState? state, Duration timePassed = Duration.zero}) {
-    if (!isSupported) return;
-    // Native dates the event when the call arrives, which may wait for attach.
-    final sinceCall = Stopwatch()..start();
-    final stateJson = state == null ? null : _encodeEventState(eventId, state);
-    unawaited(
-      _call('addEvent', () {
-        final timePassedMs = (timePassed + sinceCall.elapsed).inMilliseconds;
-        return _runtime.platform.addEvent(eventId, stateJson, timePassedMs);
-      }),
-    );
-  }
+  /// Adds an event, optionally with a [state]. [timePassed] says how long ago it happened. When encoding [state]
+  /// throws, the event is sent without it; when its JSON exceeds the Android SDK's limits (see [CorynState.toJson]),
+  /// Android drops the whole event.
+  static void addEvent(String eventId, {CorynState? state, Duration timePassed = Duration.zero}) =>
+      _impl.addEvent(eventId, state: state, timePassed: timePassed);
 
-  /// Reports a completed HTTP request. UI hiding does not mask these fields; see [CorynApiRequest].
-  static void addApiRequest(CorynApiRequest request) {
-    if (!isSupported) return;
-    unawaited(_call('addApiRequest', () => _runtime.platform.addApiRequest(request)));
-  }
+  /// Reports a completed HTTP request. UI hiding does not mask these fields; see [CorynApiRequest]. The request is
+  /// copied now, so the caller may reuse its maps and lists afterwards. It bypasses the builder's redaction
+  /// (`CorynApiRequestBuilder`); the native recorder still applies its size limits.
+  static void addApiRequest(CorynApiRequest request) => _impl.addApiRequest(request);
 
   /// Shows a native Android Toast tracked by the SDK (`Coryn.acceptToast`). The native SDK draws accepted toasts only
   /// in its own View capture, so the toast is absent from Flutter UI captures.
-  static void showToast(String text, {bool isLong = false}) {
-    if (!isSupported) return;
-    unawaited(_call('showToast', () => _runtime.platform.showToast(text, isLong)));
-  }
+  static void showToast(String text, {bool isLong = false}) => _impl.showToast(text, isLong: isLong);
 
   /// Dart capture counters (timings, outcomes) for diagnostics and benchmarks.
-  static CorynCaptureStats get captureStats => _runtime.capture.stats;
+  static CorynCaptureStats get captureStats => _impl.captureStats;
 
   /// Native bridge counters for diagnostics and benchmarks.
-  static Future<Map<String, Object?>> debugStats() async {
-    if (!await _runtime.ensureAttached()) return const <String, Object?>{};
-    return _runtime.reportingFailures('debugStats', _runtime.platform.debugStats);
-  }
-
-  static String? _encodeEventState(String eventId, CorynState state) {
-    try {
-      return jsonEncode(state.toJson());
-    } catch (error, stack) {
-      presentAppError(
-        FlutterErrorDetails(
-          exception: error,
-          stack: stack,
-          library: 'coryn_replay',
-          context: ErrorDescription('while encoding the state of Coryn event "$eventId"'),
-          silent: kReleaseMode,
-        ),
-      );
-      return null;
-    }
-  }
-
-  /// Fire-and-forget calls never throw into the app: native rejects them before `Coryn.init`, for example.
-  static Future<void> _call(String name, Future<void> Function() action) async {
-    try {
-      if (await _runtime.ensureAttached()) await action();
-    } catch (error, stack) {
-      _runtime.reportCallFailure(name, error, stack);
-    }
-  }
+  static Future<Map<String, Object?>> debugStats() => _impl.debugStats();
 }
