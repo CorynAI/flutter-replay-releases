@@ -1,0 +1,25 @@
+name: retrec_replay_http
+description: Records package:http requests as Retrec API request events. Credentials are redacted as by the Retrec Android OkHttp interceptor, and header values are also checked for URL parameters.
+version: 1.0.3
+publish_to: none
+
+environment:
+  sdk: ^3.13.0
+  flutter: '>=3.47.0'
+
+resolution: workspace
+
+dependencies:
+  flutter:
+    sdk: flutter
+  retrec_replay:
+    git:
+      url: https://github.com/CorynAI/flutter-replay-releases.git
+      path: packages/retrec_replay
+      ref: v1.0.3
+  http: ^1.5.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0

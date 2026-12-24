@@ -1,29 +1,29 @@
-# Coryn Session Replay SDK for Flutter
+# Retrec Session Replay SDK for Flutter
 
-Release builds of the Coryn Session Replay SDK for Flutter. Android records sessions through the Coryn Android SDK; on
+Release builds of the Retrec Session Replay SDK for Flutter. Android records sessions through the Retrec Android SDK; on
 other platforms every call is a no-op.
 
 | Package | Purpose |
 |---|---|
-| [`coryn_replay`](packages/coryn_replay) | Core plugin: setup, UI capture with masking, states, screens, events, errors |
-| [`coryn_replay_http`](packages/coryn_replay_http) | `CorynHttpClient` for `package:http` |
-| [`coryn_replay_dio`](packages/coryn_replay_dio) | `CorynDioInterceptor` for Dio |
+| [`retrec_replay`](packages/retrec_replay) | Core plugin: setup, UI capture with masking, states, screens, events, errors |
+| [`retrec_replay_http`](packages/retrec_replay_http) | `RetrecHttpClient` for `package:http` |
+| [`retrec_replay_dio`](packages/retrec_replay_dio) | `RetrecDioInterceptor` for Dio |
 
 ## Install
 
-Add the packages as git dependencies at a release tag (the latest is `v0.3.0`), with the same tag for all of them:
+Add the packages as git dependencies at a release tag (the latest is `v1.0.3`), with the same tag for all of them:
 
 ```yaml
 dependencies:
-  coryn_replay:
+  retrec_replay:
     git:
       url: https://github.com/CorynAI/flutter-replay-releases.git
-      path: packages/coryn_replay
-      ref: v0.3.0
+      path: packages/retrec_replay
+      ref: v1.0.3
 ```
 
-The Android app also needs the Coryn Maven repository, `minSdk` 26 or higher and `compileSdk` 36 or higher; see
-[`packages/coryn_replay/README.md`](packages/coryn_replay/README.md) for setup and usage. Release notes are in each
+The Android app also needs the Retrec Maven repository, `minSdk` 26 or higher and `compileSdk` 36 or higher; see
+[`packages/retrec_replay/README.md`](packages/retrec_replay/README.md) for setup and usage. Release notes are in each
 package's `CHANGELOG.md`.
 
 ## License

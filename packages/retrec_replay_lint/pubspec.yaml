@@ -1,0 +1,19 @@
+name: retrec_replay_lint
+description: Static analysis rules for Retrec Session Replay Flutter SDK privacy masking (RetrecHide).
+version: 1.0.3
+publish_to: none
+
+environment:
+  sdk: ^3.13.0
+
+resolution: workspace
+
+dependencies:
+  analysis_server_plugin: ^0.3.27
+  analyzer: ^14.0.0
+
+dev_dependencies:
+  analyzer_testing: ^0.4.1
+  lints: ^6.0.0
+  test: ^1.25.0
+  test_reflective_loader: ^0.4.0
